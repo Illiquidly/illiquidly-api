@@ -17,6 +17,8 @@ The documentation of the endpoints is served at `/`.
 
 On startup, TypeORM updates the database schema to match the entities (`synchronize`).
 
+To run it with the frontend and real data in Docker, see [local](local/README.md).
+
 ## How requests are answered
 
 1. `ResponseCache` answers repeated GETs from memory. Any write made by this process empties it, and entries last 2 seconds at most.

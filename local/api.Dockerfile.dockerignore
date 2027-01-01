@@ -1,0 +1,8 @@
+# .env may hold real mnemonics: it must not get into the image
+.env
+.env.*
+.git
+node_modules
+dist
+local
+*.bundle
