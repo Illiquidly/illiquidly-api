@@ -1,4 +1,5 @@
 import { ApiProperty } from "@nestjs/swagger";
+import { IsEnum } from "class-validator";
 import { Network } from "../../utils/blockchain/dto/network.dto";
 
 export class TokenDescription {
@@ -8,6 +9,7 @@ export class TokenDescription {
 }
 
 export class CW721CollectionDescription {
+  @IsEnum(Network)
   network: Network;
   address: string;
 }
