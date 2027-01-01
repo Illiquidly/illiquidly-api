@@ -1,4 +1,5 @@
 import { registerAs } from "@nestjs/config";
+import { Network } from "./blockchain/dto/network.dto";
 
 export const redisQueueConfig = registerAs("redisConfig", () => ({
   // Redis queues and set hashes
@@ -37,6 +38,10 @@ export const nftTransferAPIConfig = registerAs("nft-transfer-config", () => ({
 }));
 
 export const signingTerraConfig = registerAs("signing-terra-config", () => ({
-  testnet: process.env.TERRA_TESTNET_MNEMONIC,
-  mainnet: process.env.TERRA_MAINNET_MNEMONIC,
+  mnemonics: {
+    testnet: process.env.TERRA_TESTNET_MNEMONIC,
+    mainnet: process.env.TERRA_MAINNET_MNEMONIC,
+  } as Partial<Record<Network, string>>,
+  // What the chain registry gives as a high price, to be in the next blocks
+  gasPrice: process.env.TERRA_GAS_PRICE || "0.04uluna",
 }));

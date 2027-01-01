@@ -17,6 +17,7 @@ import { ConfigModule } from "@nestjs/config";
 import { redisQueueConfig, signingTerraConfig } from "../utils/configuration";
 import { RandomnessProviderService } from "./raffles/provide_randomness";
 import { TriggerDbUpdateService } from "./trigger_db_update";
+import { SignerService } from "../utils/blockchain/signer.service";
 import { UtilsModule } from "../utils-api/utils.module";
 import { LoanChangesService } from "./loans/loan-changes.service";
 import { LoanNotificationChangesService } from "./loans/notification-changes.service";
@@ -42,6 +43,7 @@ import { LoansModule } from "../loans/loan.module";
 
     TriggerDbUpdateService,
     RandomnessProviderService,
+    SignerService,
 
     LoanChangesService,
     LoanNotificationChangesService,

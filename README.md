@@ -4,7 +4,7 @@ The API behind the Illiquidlabs marketplace: trades, raffles, loans, NFT collect
 
 ## Run
 
-Needs Node 16 or later, MySQL 8 and Redis 6.2 or later. `docker-compose up -d` starts the last two.
+Needs Node 20.19 or later, MySQL 8 and Redis 6.2 or later. `docker-compose up -d` starts the last two.
 
 ```bash
 npm ci
@@ -27,11 +27,19 @@ On startup, TypeORM updates the database schema to match the entities (`synchron
 
 ## How the database follows the blockchain
 
-A websocket message, or a timer every 30 seconds, asks `ChangeListenerService` to update a contract. `TxFeedService` finds the transactions that aren't in the Redis set of those done, and the handlers in `chain-listener/` update what they touched.
+A message from the websocket of a Terra node, or a timer every 30 seconds, asks `ChangeListenerService` to update a contract. `TxFeedService` finds the transactions that come after those in the Redis set of the ones done, and the handlers in `chain-listener/` update what they touched.
 
 `LcdService` makes all the queries to the Terra nodes. Those for trades and NFTs are limited to 9 per second; users go before background updates.
 
+`SignerService` sends the randomness of the raffles, if the mnemonic of a wallet is set. It uses CosmJS.
+
 Run a single instance: the caches and the locks live in the process, and each instance would follow the blockchain on its own.
+
+## Local patches
+
+`patches/` holds two security fixes of NestJS that were never released for version 9. `npm ci` applies them. `npm audit` goes by version numbers, so it still lists both. The `overrides` in `package.json` force fixed versions of packages that others depend on.
+
+Remove them when moving to a later NestJS.
 
 ## Test
 

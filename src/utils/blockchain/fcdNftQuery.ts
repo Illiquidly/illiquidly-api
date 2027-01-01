@@ -1,4 +1,3 @@
-import { TxLog } from "@terra-money/terra.js";
 import axios from "axios";
 const cloudscraper = require("cloudscraper");
 import { asyncAction } from "../js/asyncAction";
@@ -7,32 +6,21 @@ import { Network } from "./dto/network.dto";
 import { getRegisteredNFTs } from "./nft_query";
 const AXIOS_TIMEOUT = 10_000;
 
+const NFT_ACTIONS = ["transfer_nft", "send_nft", "mint"];
+
 function addFromWasmEvents(tx: any, nftsInteracted: Set<string>, network: Network) {
-  for (const log of tx?.logs) {
-    if (network == Network.classic) {
-      const parsedLog = new TxLog(log.msg_index, log.log, log.events);
-      const fromContract = parsedLog.eventsByType.from_contract;
-      if (fromContract?.action) {
-        if (
-          fromContract.action.includes("transfer_nft") ||
-          fromContract.action.includes("send_nft") ||
-          fromContract.action.includes("mint")
-        ) {
-          fromContract.contract_address.forEach(nftsInteracted.add, nftsInteracted);
-        }
-      }
-    } else {
-      const parsedLog = new TxLog(log.msg_index, log.log, log.events);
-      const fromContract = parsedLog.eventsByType.wasm;
-      if (fromContract?.action) {
-        if (
-          fromContract.action.includes("transfer_nft") ||
-          fromContract.action.includes("send_nft") ||
-          fromContract.action.includes("mint")
-        ) {
-          fromContract._contract_address.forEach(nftsInteracted.add, nftsInteracted);
-        }
-      }
+  const [eventType, addressKey] =
+    network == Network.classic
+      ? ["from_contract", "contract_address"]
+      : ["wasm", "_contract_address"];
+  for (const log of tx?.logs ?? []) {
+    const attributes: { key: string; value: string }[] = log.events
+      .filter(event => event.type == eventType)
+      .flatMap(event => event.attributes);
+    if (attributes.some(({ key, value }) => key == "action" && NFT_ACTIONS.includes(value))) {
+      attributes
+        .filter(({ key }) => key == addressKey)
+        .forEach(({ value }) => nftsInteracted.add(value));
     }
   }
 }

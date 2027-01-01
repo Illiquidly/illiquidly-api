@@ -60,11 +60,11 @@ export const fcds: any = {
   mainnet: "https://phoenix-fcd.terra.dev",
 };
 
-/** When one doesn't work, new transactions are only found every 30 seconds. */
-export const ws: any = {
-  devnet: process.env.DEVNET_WS_URL || "ws://localhost:26657/websocket",
-  testnet: process.env.TESTNET_WS_URL || "wss://terra-testnet-rpc.polkachu.com/websocket",
-  mainnet: process.env.MAINNET_WS_URL || "wss://terra-rpc.publicnode.com/websocket",
+/** Used to send transactions, and to hear about new ones right away rather than every 30 seconds. */
+export const rpcs: Partial<Record<Network, string>> = {
+  devnet: process.env.DEVNET_RPC_URL || "http://localhost:26657",
+  testnet: process.env.TESTNET_RPC_URL || "https://terra-testnet-rpc.polkachu.com",
+  mainnet: process.env.MAINNET_RPC_URL || "https://terra-rpc.publicnode.com",
 };
 
 export const registeredNftContracts =

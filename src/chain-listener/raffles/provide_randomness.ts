@@ -1,31 +1,24 @@
-import { Inject, Injectable, Logger } from "@nestjs/common";
+import { Injectable, Logger } from "@nestjs/common";
 import { Cron, CronExpression } from "@nestjs/schedule";
 import { Raffle } from "../../raffles/entities/raffle.entity";
 import { Repository } from "typeorm";
 import { InjectRepository } from "@nestjs/typeorm";
 import { HttpCachingChain, HttpChainClient, fetchBeacon, ChainedBeacon } from "./beacon";
-import { MsgExecuteContract } from "@terra-money/terra.js";
-import { chains, contracts } from "../../utils/blockchain/chains";
+import { contracts } from "../../utils/blockchain/chains";
 import { Network } from "../../utils/blockchain/dto/network.dto";
-import { Address } from "../../utils/blockchain/terra_utils";
-import { signingTerraConfig } from "../../utils/configuration";
-import { ConfigType } from "@nestjs/config";
-import { asyncAction } from "../../utils/js/asyncAction";
+import { SignerService } from "../../utils/blockchain/signer.service";
 import { RafflesService } from "../../raffles/raffles.service";
-const pMap = require("p-map");
 
 @Injectable()
 export class RandomnessProviderService {
-  signingTerraConfig: ConfigType<typeof signingTerraConfig>;
   private readonly logger = new Logger(RandomnessProviderService.name);
+  private isRunning = false;
 
   constructor(
     @InjectRepository(Raffle) private rafflesRepository: Repository<Raffle>,
     private readonly rafflesService: RafflesService,
-    @Inject(signingTerraConfig.KEY) queueConfig: ConfigType<typeof signingTerraConfig>,
-  ) {
-    this.signingTerraConfig = queueConfig;
-  }
+    private readonly signer: SignerService,
+  ) {}
 
   async getBeacon(): Promise<ChainedBeacon> {
     const chainHash = "8990e7a9aaed2ffed73dbd7092123d6f289930540d7651336225dc172e51b2ce"; // (hex encoded)
@@ -46,70 +39,65 @@ export class RandomnessProviderService {
 
   @Cron(CronExpression.EVERY_10_SECONDS)
   async provideRandomness() {
-    // 1. We query all raffles with a closed status and no randomness in the database
+    // A transaction may take longer than that, and sending it again would only cost fees
+    if (this.isRunning) return;
+    this.isRunning = true;
+    try {
+      // 1. We query all raffles with a closed status and no randomness in the database
+      const closedRaffles: { raffle_id: number; network: Network }[] = await this.rafflesRepository
+        .createQueryBuilder("raffle")
+        .select("raffle.raffle_id, raffle.network ")
+        .where("state = 'closed' AND randomness_owner IS NULL")
+        .innerJoin("raffle.participants", "participants")
+        .distinct(true)
+        .getRawMany();
 
-    const closedRaffles: {
-      raffle_id: string,
-      network: Network
-    }[] = await this.rafflesRepository
-      .createQueryBuilder("raffle")
-      .select("raffle.raffle_id, raffle.network ")
-      .where("state = 'closed' AND randomness_owner IS NULL")
-      .innerJoin("raffle.participants","participants")
-      .distinct(true)
-      .getRawMany()
+      const networks = Object.values(Network).filter(
+        network =>
+          this.signer.hasWallet(network) && closedRaffles.some(raffle => raffle.network == network),
+      );
+      if (!networks.length) return;
 
-    const nbRaffles = closedRaffles.length;
+      // 2. We look for the latests randomness
+      const beacon = await this.getBeacon();
+      await Promise.all(
+        networks.map(network => {
+          const raffles = closedRaffles.filter(raffle => raffle.network == network);
+          return this.sendRandomness(
+            network,
+            raffles.map(raffle => raffle.raffle_id),
+            beacon,
+          );
+        }),
+      );
+    } finally {
+      this.isRunning = false;
+    }
+  }
 
-    // 2. We look for the latests randomness
-    if (!nbRaffles) {
-      this.logger.log("No randomness to provide, sorry :/");
-      return;
+  private async sendRandomness(network: Network, raffleIds: number[], beacon: ChainedBeacon) {
+    const randomness = {
+      round: beacon.round,
+      signature: Buffer.from(beacon.signature, "hex").toString("base64"),
+      previous_signature: Buffer.from(beacon.previous_signature, "hex").toString("base64"),
+    };
+    try {
+      const txHash = await this.signer.execute(
+        network,
+        contracts[network].raffle,
+        raffleIds.map(id => ({ update_randomness: { raffle_id: id, randomness } })),
+      );
+      this.logger.log(`Posted randomness for raffles ${raffleIds.join()} on ${network}: ${txHash}`);
+    } catch (error) {
+      this.logger.error(`Couldn't post randomness on ${network}: ${error.message}`);
     }
 
-    const beacon = await this.getBeacon();
-
-    pMap(Object.keys(chains), async (network: Network) => {
-      if (!this.signingTerraConfig[network] || this.signingTerraConfig[network] == "") {
-        return;
-      }
-      const mnemonic = this.signingTerraConfig[network];
-      const handler = new Address(mnemonic, network);
-
-      const updateMessages = closedRaffles
-        .filter(raffle => raffle.network == network)
-        .map(raffle => {
-          const executeMsg = {
-            update_randomness: {
-              raffle_id: raffle.raffle_id,
-              randomness: {
-                round: beacon.round,
-                signature: Buffer.from(beacon.signature, "hex").toString("base64"),
-                previous_signature: Buffer.from(beacon.previous_signature, "hex").toString(
-                  "base64",
-                ),
-              },
-            },
-          };
-          return new MsgExecuteContract(
-            handler.wallet.key.accAddress, // sender
-            contracts[network].raffle, // contract account address
-            executeMsg, // handle msg,
-          );
-        });
-      if (updateMessages.length) {
-        const [error, response] = await asyncAction(handler.post(updateMessages));
-        if (error) {
-          this.logger.error(error);
-
-          // If there is an error, we need to update the raffle
-          return pMap(closedRaffles, (raffle)=>{
-            return this.rafflesService.updateRaffleAndParticipants(network, raffle.raffle_id)
-
-          })
-        }
-        this.logger.log(`Posted transaction for raffle randomness : ${JSON.stringify(response)}`);
-      }
-    });
+    // Either way the raffles may have changed on chain. Until we know, they'd look like they still need it
+    const updates = await Promise.allSettled(
+      raffleIds.map(id => this.rafflesService.updateRaffleAndParticipants(network, id)),
+    );
+    for (const update of updates) {
+      if (update.status === "rejected") this.logger.error(update.reason);
+    }
   }
 }
