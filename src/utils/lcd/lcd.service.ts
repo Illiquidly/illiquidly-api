@@ -89,9 +89,17 @@ export class LcdService {
     return data;
   }
 
-  /** One page of the transactions that emitted `event`, oldest first. Pages start at 1. */
-  async txs(network: string, event: string, page: number): Promise<TxResponse[]> {
-    const { tx_responses: txs } = await this.get(network, "/cosmos/tx/v1beta1/txs", {
+  /**
+   * One page of the transactions that emitted `event`, and how many there are in
+   * all. Pages start at 1. Nodes refuse those after the last one.
+   */
+  async txs(
+    network: string,
+    event: string,
+    page: number,
+    order: "oldestFirst" | "newestFirst",
+  ): Promise<{ txs: TxResponse[]; total: number }> {
+    const answer = await this.get(network, "/cosmos/tx/v1beta1/txs", {
       // Cosmos SDK 0.45 and older
       events: event,
       "pagination.offset": (page - 1) * TXS_PER_PAGE,
@@ -100,9 +108,12 @@ export class LcdService {
       page,
       limit: TXS_PER_PAGE,
       query: event,
-      order_by: "ORDER_BY_ASC",
+      order_by: order === "oldestFirst" ? "ORDER_BY_ASC" : "ORDER_BY_DESC",
     });
-    return txs ?? [];
+    return {
+      txs: answer.tx_responses ?? [],
+      total: Number(answer.total ?? answer.pagination?.total ?? 0),
+    };
   }
 
   /**

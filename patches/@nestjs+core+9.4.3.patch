@@ -1,0 +1,19 @@
+diff --git a/node_modules/@nestjs/core/router/sse-stream.js b/node_modules/@nestjs/core/router/sse-stream.js
+index 207a751..a9aa451 100644
+--- a/node_modules/@nestjs/core/router/sse-stream.js
++++ b/node_modules/@nestjs/core/router/sse-stream.js
+@@ -50,9 +50,11 @@ class SseStream extends stream_1.Transform {
+         return super.pipe(destination, options);
+     }
+     _transform(message, encoding, callback) {
+-        let data = message.type ? `event: ${message.type}\n` : '';
+-        data += message.id ? `id: ${message.id}\n` : '';
+-        data += message.retry ? `retry: ${message.retry}\n` : '';
++        // Backport of GHSA-36xv-jgw5-4q75, from 11.1.18
++        const sanitize = (val) => String(val).replace(/[\r\n]/g, '');
++        let data = message.type ? `event: ${sanitize(message.type)}\n` : '';
++        data += message.id ? `id: ${sanitize(message.id)}\n` : '';
++        data += message.retry ? `retry: ${sanitize(message.retry)}\n` : '';
+         data += message.data ? toDataString(message.data) : '';
+         data += '\n';
+         this.push(data);

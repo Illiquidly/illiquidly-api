@@ -7,15 +7,15 @@ export const chains: any = {
     chainId: "localterra",
   },
   testnet: {
-    URL: process.env.TESTNET_LCD_URL || "https://pisco-lcd.terra.dev",
+    URL: process.env.TESTNET_LCD_URL || "https://terra-testnet-api.polkachu.com",
     chainID: "pisco-1",
   },
   classic: {
-    URL: process.env.CLASSIC_LCD_URL || "https://columbus-lcd.terra.dev",
+    URL: process.env.CLASSIC_LCD_URL || "https://terra-classic-lcd.publicnode.com",
     chainID: "columbus-5",
   },
   mainnet: {
-    URL: process.env.MAINNET_LCD_URL || "https://phoenix-lcd.terra.dev",
+    URL: process.env.MAINNET_LCD_URL || "https://terra-rest.publicnode.com",
     chainID: "phoenix-1",
   },
 };
@@ -60,11 +60,11 @@ export const fcds: any = {
   mainnet: "https://phoenix-fcd.terra.dev",
 };
 
-/** Without one, new transactions are only found every 30 seconds. */
+/** When one doesn't work, new transactions are only found every 30 seconds. */
 export const ws: any = {
   devnet: process.env.DEVNET_WS_URL || "ws://localhost:26657/websocket",
-  testnet: process.env.TESTNET_WS_URL,
-  mainnet: process.env.MAINNET_WS_URL,
+  testnet: process.env.TESTNET_WS_URL || "wss://terra-testnet-rpc.polkachu.com/websocket",
+  mainnet: process.env.MAINNET_WS_URL || "wss://terra-rpc.publicnode.com/websocket",
 };
 
 export const registeredNftContracts =

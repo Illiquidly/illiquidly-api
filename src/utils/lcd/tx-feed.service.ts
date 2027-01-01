@@ -18,8 +18,12 @@ export class TxFeedService {
 
   /**
    * Calls `handle` with each batch of new transactions. The hashes of those done
-   * are kept in the redis set `setName`, whose size tells where to resume.
-   * If `handle` fails, its batch is given again next time.
+   * are kept in the redis set `setName`. If `handle` fails, its batch is given
+   * again next time.
+   *
+   * Transactions are always done in order, so the new ones are all after the last
+   * one in the set. Their positions can't be relied on: most nodes forget the old
+   * transactions after a while.
    */
   async processNew(
     network: Network,
@@ -29,32 +33,58 @@ export class TxFeedService {
   ): Promise<void> {
     const key = `${setName}-${network}`;
     for (;;) {
-      const { txs, isLast } = await this.fetchBatch(network, event, await this.redis.scard(key));
-      if (!txs.length) return;
+      const newest = await this.lcd.txs(network, event, 1, "newestFirst");
+      let newTxs = await this.withoutDone(key, newest.txs);
+      // Otherwise there are more new ones before this page
+      const isLast = newTxs.length < newest.txs.length || newest.total <= newest.txs.length;
+      if (isLast) newTxs.reverse();
+      else newTxs = await this.fetchOldestNew(network, event, key, newest.total);
 
-      const hashes = txs.map(tx => tx.txhash);
-      const seen = await this.redis.smismember(key, hashes);
-      const newTxs = txs.filter((_, i) => !seen[i]);
-      if (!newTxs.length) return;
-
-      await handle(newTxs);
-      await this.redis.sadd(key, hashes);
-      if (isLast) return;
+      if (newTxs.length) {
+        await handle(newTxs);
+        await this.redis.sadd(
+          key,
+          newTxs.map(tx => tx.txhash),
+        );
+      }
+      if (isLast || !newTxs.length) return;
     }
   }
 
-  private async fetchBatch(
+  private async fetchOldestNew(
     network: Network,
     event: string,
-    offset: number,
-  ): Promise<{ txs: TxResponse[]; isLast: boolean }> {
-    const txs: TxResponse[] = [];
-    const firstPage = Math.floor(offset / TXS_PER_PAGE) + 1;
-    for (let page = firstPage; page < firstPage + PAGES_PER_BATCH; page++) {
-      const pageTxs = await this.lcd.txs(network, event, page);
-      txs.push(...pageTxs);
-      if (pageTxs.length < TXS_PER_PAGE) return { txs, isLast: true };
+    key: string,
+    total: number,
+  ): Promise<TxResponse[]> {
+    const lastPage = Math.ceil(total / TXS_PER_PAGE);
+    const fetchNew = async (page: number) => {
+      const { txs } = await this.lcd.txs(network, event, page, "oldestFirst");
+      return this.withoutDone(key, txs);
+    };
+
+    // Look for the first page that has new ones. The last page does
+    let low = 1;
+    let high = lastPage;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      if ((await fetchNew(middle)).length) high = middle;
+      else low = middle + 1;
     }
-    return { txs, isLast: false };
+
+    const newTxs: TxResponse[] = [];
+    for (let page = low; page <= lastPage && page < low + PAGES_PER_BATCH; page++) {
+      newTxs.push(...(await fetchNew(page)));
+    }
+    return newTxs;
+  }
+
+  private async withoutDone(key: string, txs: TxResponse[]): Promise<TxResponse[]> {
+    if (!txs.length) return [];
+    const done = await this.redis.smismember(
+      key,
+      txs.map(tx => tx.txhash),
+    );
+    return txs.filter((_, i) => !done[i]);
   }
 }
