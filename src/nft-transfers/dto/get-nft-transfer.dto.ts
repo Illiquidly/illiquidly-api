@@ -1,4 +1,4 @@
-import { TokenResponse } from "src/utils-api/dto/nft.dto";
+import { TokenResponse } from "../../utils-api/dto/nft.dto";
 import { Network } from "../../utils/blockchain/dto/network.dto";
 import { IsAddress } from "../../utils/nest/addressValidator";
 

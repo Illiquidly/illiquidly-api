@@ -1,5 +1,4 @@
 import { Module } from "@nestjs/common";
-import { QueryLimitService } from "../utils/queryLimit.service";
 import {
   CollectionsController,
   CounterTradeTokensController,
@@ -11,14 +10,32 @@ import { TypeOrmModule } from "@nestjs/typeorm";
 import Entities from "../utils/entities";
 import {
   CW721CollectionCrudService,
-  CW721TokenCrudService,
   CW721TokenInCounterTradeCrudService,
   CW721TokenInTradeCrudService,
 } from "./cw721CrudService";
 import { RedLockService } from "../utils/lock.service";
 import { ConfigModule } from "@nestjs/config";
 import { nftContentAPIConfig } from "../utils/configuration";
-import { RawLCDQuery } from "../utils/blockchain/queryRawLCD.service";
+import { BlockchainLoanQuery } from "../utils/blockchain/loanQuery";
+import { BlockchainNFTQuery } from "../utils/blockchain/nft_query";
+import { BlockchainTradeQuery } from "../utils/blockchain/p2pTradeQuery";
+import { BlockchainRaffleQuery } from "../utils/blockchain/raffleQuery";
+import { LcdService } from "../utils/lcd/lcd.service";
+import { TxFeedService } from "../utils/lcd/tx-feed.service";
+import { TokenStore } from "./token-store.service";
+
+const SHARED_SERVICES = [
+  UtilsService,
+  TokenStore,
+  RedLockService,
+
+  LcdService,
+  TxFeedService,
+  BlockchainNFTQuery,
+  BlockchainTradeQuery,
+  BlockchainRaffleQuery,
+  BlockchainLoanQuery,
+];
 
 @Module({
   imports: [
@@ -34,16 +51,11 @@ import { RawLCDQuery } from "../utils/blockchain/queryRawLCD.service";
     CounterTradeTokensController,
   ],
   providers: [
-    UtilsService,
-    QueryLimitService,
-    RedLockService,
+    ...SHARED_SERVICES,
     CW721CollectionCrudService,
-    CW721TokenCrudService,
     CW721TokenInTradeCrudService,
     CW721TokenInCounterTradeCrudService,
-
-    RawLCDQuery,
   ],
-  exports: [UtilsService, QueryLimitService, RedLockService, RawLCDQuery],
+  exports: SHARED_SERVICES,
 })
 export class UtilsModule {}

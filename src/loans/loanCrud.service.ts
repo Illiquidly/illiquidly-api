@@ -1,22 +1,23 @@
 import { Injectable } from "@nestjs/common";
-import { TypeOrmCrudService } from "@rewiko/crud-typeorm";
-
 import { InjectRepository } from "@nestjs/typeorm";
-import { AbstractFilterToSelectCrudService } from "../trades/tradeCrud.service";
+import { TypeOrmCrudService } from "@rewiko/crud-typeorm";
+import { Repository } from "typeorm";
+import { TokenStore } from "../utils-api/token-store.service";
+import { PagedCrudService } from "../utils/crud/paged-crud.service";
 import { Loan, LoanFavorite, LoanNotification } from "./entities/loan.entity";
 import { Offer } from "./entities/offer.entity";
 
 @Injectable()
-export class LoanCrudService extends AbstractFilterToSelectCrudService<Loan> {
-  constructor(@InjectRepository(Loan) repo) {
-    super(repo);
+export class LoanCrudService extends PagedCrudService<Loan> {
+  constructor(@InjectRepository(Loan) repo: Repository<Loan>, tokens: TokenStore) {
+    super(repo, tokens);
   }
 }
 
 @Injectable()
-export class OfferCrudService extends AbstractFilterToSelectCrudService<Offer> {
-  constructor(@InjectRepository(Offer) repo) {
-    super(repo);
+export class OfferCrudService extends PagedCrudService<Offer> {
+  constructor(@InjectRepository(Offer) repo: Repository<Offer>, tokens: TokenStore) {
+    super(repo, tokens);
   }
 }
 

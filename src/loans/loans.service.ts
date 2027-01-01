@@ -1,28 +1,17 @@
-import { Injectable, NotFoundException } from "@nestjs/common";
-import { asyncAction } from "../utils/js/asyncAction";
-import { Network } from "../utils/blockchain/dto/network.dto";
-import { UtilsService } from "../utils-api/utils.service";
-import { QueryLimitService } from "../utils/queryLimit.service";
-import { BlockchainNFTQuery } from "../utils/blockchain/nft_query";
+import { Injectable } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
+import big from "big.js";
 import { Repository } from "typeorm";
-
-import { Asset, CW721Coin } from "../utils-api/dto/nft.dto";
-import {
-  BlockChainCollateralInfo,
-  BlockChainLoanResponse,
-  BlockChainOfferResponse,
-  LoanState,
-  Term,
-} from "../utils/blockchain/dto/loan-info.dto";
-import {
-  Loan,
-  LoanFavorite,
-  LoanNotification,
-  NotificationStatus,
-  SimpleFavorite,
-} from "./entities/loan.entity";
+import { coinToRawCoin } from "../trades/trades.service";
+import { UtilsService } from "../utils-api/utils.service";
+import { ignoreNotFound, orNotFound } from "../utils/blockchain/chainAnswer";
+import { BlockChainCollateralInfo, LoanState, Term } from "../utils/blockchain/dto/loan-info.dto";
+import { Network } from "../utils/blockchain/dto/network.dto";
 import { BlockchainLoanQuery } from "../utils/blockchain/loanQuery";
+import { Coalescer, KeyedMutex, settleAll, Throttled } from "../utils/concurrency";
+import { formatDecimal } from "../utils/js/parseCoin";
+import { LcdService } from "../utils/lcd/lcd.service";
+import { FavoriteList } from "../utils/nest/favorites";
 import {
   LoanInfoResponse,
   LoanResponse,
@@ -30,243 +19,206 @@ import {
   OfferResponse,
   TermsResponse,
 } from "./dto/getLoans.dto";
+import { Loan, LoanFavorite, LoanNotification, NotificationStatus } from "./entities/loan.entity";
 import { Offer } from "./entities/offer.entity";
-import { coinToRawCoin } from "../trades/trades.service";
-import { formatDecimal } from "../utils/js/parseCoin";
-const pMap = require("p-map");
-const _ = require("lodash");
-import big from "big.js";
-import { RedLockService } from "../utils/lock.service";
+
+/** How late the state of a loan may change, on top of the age of the block height */
+const STATES_MAX_AGE_MS = 1_000;
 
 @Injectable()
 export class LoansService {
-  loanQuery: BlockchainLoanQuery;
-  nftQuery: BlockchainNFTQuery;
+  private readonly loanUpdates = new Coalescer<Loan>();
+  /** Nothing in the database prevents saving an offer twice. */
+  private readonly offerSaves = new KeyedMutex();
+  private readonly stateUpdate = new Throttled(STATES_MAX_AGE_MS, () => this.updateStates());
+  private readonly favorites: FavoriteList<"loans", Loan>;
+
   constructor(
     @InjectRepository(Loan) private loansRepository: Repository<Loan>,
     @InjectRepository(Offer) private offerRepository: Repository<Offer>,
     @InjectRepository(LoanNotification)
     private notificationRepository: Repository<LoanNotification>,
-    @InjectRepository(LoanFavorite)
-    private favoriteRepository: Repository<LoanFavorite>,
+    @InjectRepository(LoanFavorite) favoriteRepository: Repository<LoanFavorite>,
     private readonly utilsService: UtilsService,
-    private readonly queryLimitService: QueryLimitService,
-    private readonly redlockService: RedLockService,
+    private readonly loanQuery: BlockchainLoanQuery,
+    private readonly lcd: LcdService,
   ) {
-    this.loanQuery = new BlockchainLoanQuery(
-      this.queryLimitService.sendIndependentQuery.bind(this.queryLimitService),
-    );
-
-    this.nftQuery = new BlockchainNFTQuery(
-      this.queryLimitService.sendIndependentQuery.bind(this.queryLimitService),
-    );
+    this.favorites = new FavoriteList(favoriteRepository, loansRepository, "loans");
   }
 
-  private async queryDistantLoanAndParseForDB(
-    network: Network,
-    borrower: string,
-    loanId: number,
-  ): Promise<Loan> {
-    // We try to query the raffle on_chain directly :
-    const [queryErr, distantLoanInfo]: [any, BlockChainCollateralInfo] = await asyncAction(
-      this.loanQuery.getCollateralInfo(network, borrower, loanId),
-    );
-    if (queryErr) {
-      throw new NotFoundException("Loan Not Found");
-    }
-    // We parse the new queried object for the database
-
-    return this.mapDistantLoanToDB(network, {
-      borrower,
-      loanId,
-      collateral: distantLoanInfo,
-    });
+  /** Updates what changes without a transaction on the loan itself. */
+  ensureStatesAreCurrent(): Promise<void> {
+    return this.stateUpdate.run();
   }
 
-  private async queryDistantOfferAndParseForDB(
-    network: Network,
-    globalOfferId: string,
-  ): Promise<Offer> {
-    // We try to query the counter_trade on_chain directly :
-    const [queryErr, distantOfferInfo]: [any, BlockChainOfferResponse] = await asyncAction(
-      this.loanQuery.getOfferInfo(network, globalOfferId),
+  private async updateStates(): Promise<void> {
+    // We update the terms for loans that have been accepted
+    await this.loansRepository.query(`
+        UPDATE loan
+        INNER JOIN offer ON offer.loan_id = loan.id
+        SET loan.terms_duration_in_blocks = offer.terms_duration_in_blocks,
+           loan.terms_principle_denom = offer.terms_principle_denom,
+           loan.terms_principle_amount = offer.terms_principle_amount,
+           loan.terms_interest = offer.terms_interest
+        WHERE offer.state = "accepted" AND loan.terms_interest IS NULL
+    `);
+
+    // We update the state of loans that are defaulted but have not been changed on the blockchain for now
+    const networks = [Network.mainnet, Network.testnet];
+    await Promise.all(
+      networks.map(async network => {
+        const height = await this.lcd.blockHeight(network);
+        if (height === undefined) return;
+        await this.loansRepository.query(
+          `UPDATE loan
+           INNER JOIN offer active_offer ON active_offer.id = loan.active_offer_id
+           SET loan.state = 'pending_default'
+           WHERE loan.state = 'started' AND loan.network = ?
+             AND loan.start_block + active_offer.terms_duration_in_blocks < ?`,
+          [network, height],
+        );
+      }),
     );
-    if (queryErr) {
-      throw new NotFoundException("Offer Not Found");
-    }
-    // We save the new queried trade Info To the database
-    return {
-      id: null,
-      network,
-      globalOfferId,
-      borrower: distantOfferInfo.offerInfo.borrower,
-      loanId: distantOfferInfo.offerInfo.loanId,
-      lender: distantOfferInfo.offerInfo.lender,
-      loan: null,
-      terms: distantOfferInfo.offerInfo.terms,
-      state: distantOfferInfo.offerInfo.state,
-      listDate: new Date(distantOfferInfo.offerInfo.listDate / 1000000),
-      depositedFunds: distantOfferInfo.offerInfo.depositedFunds ?? { amount: null, denom: null },
-      comment: distantOfferInfo.offerInfo.comment,
-    };
   }
 
   // When updating a loan directly from the Blockchain, you want to update their loanInfo only
-  async updateLoan(network: Network, borrower: string, loanId: number) {
-    const [, loanInfo]: [any, Loan] = await asyncAction(
-      this.loansRepository.findOne({
-        relations: { offers: true },
-        where: { borrower, loanId, network },
-      }),
-    );
+  updateLoan(network: Network, borrower: string, loanId: number): Promise<Loan> {
+    return this.loanUpdates.run(`${network}/${borrower}/${loanId}`, async () => {
+      const [savedLoan, collateral, height] = await Promise.all([
+        this.loansRepository.findOne({
+          relations: { offers: true },
+          where: { borrower, loanId, network },
+        }),
+        orNotFound(this.loanQuery.getCollateralInfo(network, borrower, loanId), "Loan Not Found"),
+        this.lcd.blockHeight(network),
+      ]);
 
-    // We query the brand new on-chain info
-    const loanDBObject = await this.queryDistantLoanAndParseForDB(network, borrower, loanId);
-    // We assign the old id to the new object, to save it in place
-    loanDBObject.id = loanInfo?.id;
-    loanDBObject.offers = loanInfo?.offers ?? [];
+      const loan = await this.mapDistantLoanToDB(network, borrower, loanId, collateral);
+      // We assign the old id to the new object, to save it in place
+      loan.id = savedLoan?.id;
+      // The active offer refers to the loan, so a new loan has to be saved first
+      if (!loan.id) await this.loansRepository.save(loan);
 
-    // We verify the loan is not in the liquidation_pending state
-    const block = await this.queryLimitService.getBlockHeight(network);
+      if (collateral.activeOffer) {
+        const offer = await this.fetchOffer(network, collateral.activeOffer);
+        loan.activeOffer = await this.saveOffer(offer, loan);
+      }
+      if (
+        loan.state == LoanState.Started &&
+        loan.startBlock + loan.activeOffer?.terms?.durationInBlocks < height
+      ) {
+        loan.state = LoanState.PendingDefault;
+      }
+      await this.loansRepository.save(loan);
 
-    // We try to update the loan. If the loan already exists, we don't care
-    // This is a workaround, because we don't have functionnal lock
-
-    await this.redlockService.doWithLock(
-      `update_offer_${loanDBObject.loanId}-${loanDBObject.borrower}`,
-      async () => {
-        return asyncAction(this.loansRepository.save(loanDBObject));
-      },
-    );
-
-    // After it's saved, we add the activeOffer if necessary
-    if (loanDBObject.activeOfferOfferId) {
-      loanDBObject.activeOffer = await this.updateOffer(network, loanDBObject.activeOfferOfferId);
-    }
-
-    // We check for the actual offer state
-    if (
-      loanDBObject.state == LoanState.Started &&
-      loanDBObject.startBlock + loanDBObject?.activeOffer?.terms?.durationInBlocks <
-        parseInt(block.block.header.height)
-    ) {
-      loanDBObject.state = LoanState.PendingDefault;
-    }
-
-    await this.redlockService.doWithLock(
-      `update_offer_${loanDBObject.loanId}-${loanDBObject.borrower}`,
-      async () => {
-        return asyncAction(this.loansRepository.save(loanDBObject));
-      },
-    );
-
-    // We save it again
-
-    return loanDBObject;
+      loan.offers = savedLoan?.offers ?? [];
+      return loan;
+    });
   }
 
-  async updateLoanAndOffers(network: Network, borrower: string, loanId: number) {
-    // We start by updating the loan
-    const loanInfo = await this.updateLoan(network, borrower, loanId);
-    // Then we update every offer associated with the loan in the database
-    await pMap(loanInfo.offers, async (offer: Offer) =>
-      asyncAction(this.updateOffer(network, offer.globalOfferId)),
-    );
+  /** Updates a loan and its offers, including those that aren't in the database yet. */
+  async updateLoanAndOffers(
+    network: Network,
+    borrower: string,
+    loanId: number,
+    newOfferIds: string[] = [],
+  ): Promise<void> {
+    const { offers, activeOffer } = await this.updateLoan(network, borrower, loanId);
+    const ids = new Set([...newOfferIds, ...offers.map(offer => offer.globalOfferId)]);
+    ids.delete(activeOffer?.globalOfferId); // That one was just updated
+    await settleAll([...ids].map(id => this.updateOffer(network, id).catch(ignoreNotFound)));
   }
 
   async updateOffer(network: Network, globalOfferId: string): Promise<Offer> {
-    return await this.redlockService.doWithLock(`update_offer_${globalOfferId}`, async () => {
-      const [, offerInfo] = await asyncAction(
-        this.offerRepository.findOne({
-          relations: { loan: true },
-          where: { network, globalOfferId },
-        }),
-      );
-
-      const offerDBObject: Offer = await this.queryDistantOfferAndParseForDB(
-        network,
-        globalOfferId,
-      );
-
-      // We assign the old id to the new object, to save it in place
-      offerDBObject.id = offerInfo?.id;
-      offerDBObject.loan = offerInfo?.loan;
-
-      // We try to get the associated trade if it exists in the database
-      if (!offerDBObject?.loan) {
-        // We query the database to look for the corresponding trade
-        const [, loanInfo] = await asyncAction(
-          this.loansRepository.findOneBy({
-            network,
-            borrower: offerDBObject.borrower,
-            loanId: offerDBObject.loanId,
-          }),
-        );
-        if (loanInfo) {
-          // If it was already registered, we can simply save it
-          offerDBObject.loan = loanInfo;
-        } else {
-          // If it was not in the database, we have to look else-where
-          offerDBObject.loan = await this.updateLoan(
-            network,
-            offerDBObject.borrower,
-            offerDBObject.loanId,
-          );
-        }
-      }
-      return this.offerRepository.save(offerDBObject);
-    });
+    const offer = await this.fetchOffer(network, globalOfferId);
+    const { borrower, loanId } = offer;
+    const loan =
+      (await this.loansRepository.findOneBy({ network, borrower, loanId })) ??
+      // If it was not in the database, we have to look else-where
+      (await this.updateLoan(network, borrower, loanId));
+    await this.saveOffer(offer, loan);
+    return { ...offer, loan };
   }
 
   async getLoanById(network: Network, borrower: string, loanId: number): Promise<LoanResponse> {
     const loanDBObject = await this.updateLoan(network, borrower, loanId);
-
-    return await this.parseLoanDBToResponse(network, loanDBObject);
+    return this.parseLoanDBToResponse(network, loanDBObject);
   }
 
   async getOfferById(network: Network, globalOfferId: string): Promise<OfferResponse> {
     const offerDBObject = await this.updateOffer(network, globalOfferId);
-
-    // Now we return the database response
     return this.parseOfferDBToResponse(network, offerDBObject);
   }
 
-  async mapDistantLoanToDB(network: Network, loanInfo: BlockChainLoanResponse): Promise<Loan> {
+  private async fetchOffer(network: Network, globalOfferId: string): Promise<Offer> {
+    const { offerInfo } = await orNotFound(
+      this.loanQuery.getOfferInfo(network, globalOfferId),
+      "Offer Not Found",
+    );
     return {
-      id: null,
+      id: undefined,
       network,
-      loanId: loanInfo.loanId,
-      borrower: loanInfo.borrower,
-      state: loanInfo.collateral.state,
-      cw721Assets: await pMap(
-        loanInfo.collateral.associatedAssets.filter((asset: Asset) => !!asset.cw721Coin),
-        async (asset: CW721Coin) => {
-          const token = await this.utilsService.nftTokenInfoFromDB(
-            network,
-            asset.cw721Coin.address,
-            asset.cw721Coin.tokenId,
-          );
-          return token;
-        },
-      ),
-      cw1155Assets: loanInfo.collateral.associatedAssets.filter((asset: Asset) => asset.cw1155Coin),
-      terms: loanInfo.collateral.terms,
-      startBlock: loanInfo.collateral.startBlock,
-      listDate: new Date(loanInfo.collateral.listDate / 1000000),
-      offerAmount: loanInfo.collateral.offerAmount,
+      globalOfferId,
+      borrower: offerInfo.borrower,
+      loanId: offerInfo.loanId,
+      lender: offerInfo.lender,
+      loan: undefined,
+      terms: offerInfo.terms,
+      state: offerInfo.state,
+      listDate: new Date(offerInfo.listDate / 1000000),
+      depositedFunds: offerInfo.depositedFunds ?? { amount: null, denom: null },
+      comment: offerInfo.comment,
+    };
+  }
+
+  /** Takes the place of the offer that has the same global id, if there is one. */
+  private saveOffer(offer: Offer, loan: Loan): Promise<Offer> {
+    const { network, globalOfferId } = offer;
+    return this.offerSaves.run(`${network}/${globalOfferId}`, async () => {
+      const savedOffer = await this.offerRepository.findOneBy({ network, globalOfferId });
+      offer.id = savedOffer?.id;
+      // Only its id, as the loan refers to the offer too
+      const { id, loanId } = await this.offerRepository.save({ ...offer, loan: { id: loan.id } });
+      // `loanId` and `loan` share a column, which ends up with the id of the loan in the database
+      return Object.assign(offer, { id, loanId });
+    });
+  }
+
+  private async mapDistantLoanToDB(
+    network: Network,
+    borrower: string,
+    loanId: number,
+    collateral: BlockChainCollateralInfo,
+  ): Promise<Loan> {
+    const tokens = await Promise.all(
+      collateral.associatedAssets
+        .filter(asset => asset.cw721Coin)
+        .map(({ cw721Coin: { address, tokenId } }) =>
+          this.utilsService.nftTokenInfoFromDB(network, address, tokenId),
+        ),
+    );
+    return {
+      id: undefined,
+      network,
+      loanId,
+      borrower,
+      state: collateral.state,
+      // A token that can't be found anywhere has no row to refer to
+      cw721Assets: tokens.filter(token => token),
+      cw1155Assets: collateral.associatedAssets.filter(asset => asset.cw1155Coin),
+      terms: collateral.terms,
+      startBlock: collateral.startBlock,
+      listDate: new Date(collateral.listDate / 1000000),
+      offerAmount: collateral.offerAmount,
       offers: undefined,
-      loanFavorites: null,
-      activeOfferOfferId: loanInfo.collateral.activeOffer,
-      comment: loanInfo.collateral.comment,
-      loanPreview: JSON.stringify(loanInfo.collateral.loanPreview),
+      loanFavorites: undefined,
+      activeOfferOfferId: collateral.activeOffer,
+      comment: collateral.comment,
+      loanPreview: JSON.stringify(collateral.loanPreview),
     };
   }
 
   async parseLoanDBToResponse(network: Network, loan: Loan): Promise<LoanResponse> {
-    if (loan.activeOffer) {
-      loan.activeOffer.loan = null;
-    }
-
     const loanInfo: LoanInfoResponse = {
       associatedAssets: (loan.cw721Assets ?? [])
         .map(asset => {
@@ -278,7 +230,9 @@ export class LoansService {
       listDate: loan.listDate.toISOString(),
       state: loan.state,
       offerAmount: loan.offerAmount,
-      activeOffer: loan.activeOffer ? this.parseOfferDBToResponse(network, loan.activeOffer) : null,
+      activeOffer: loan.activeOffer
+        ? this.parseOfferDBToResponse(network, { ...loan.activeOffer, loan: null })
+        : null,
       startBlock: loan.startBlock,
       comment: loan.comment,
       loanPreview: await this.utilsService.parseTokenPreview(network, loan.loanPreview),
@@ -327,68 +281,17 @@ export class LoansService {
       .execute();
   }
 
-  async addFavoriteLoan(network: Network, user: string, borrower: string, loanId: number) {
-    let currentFavorite: LoanFavorite = await this.favoriteRepository.findOne({
-      relations: {
-        loans: true,
-      },
-      where: {
-        network,
-        user,
-      },
-    });
-
-    if (!currentFavorite) {
-      currentFavorite = {
-        id: null,
-        network,
-        user,
-        loans: [],
-      };
-    }
-    // We query the raffle informations
-    const newLoan = await this.loansRepository.findOneBy({ network, borrower, loanId });
-
-    if (newLoan) {
-      currentFavorite.loans.push(newLoan);
-    }
-
-    currentFavorite.loans = _.uniqBy(currentFavorite.loans, (loan: Loan) => loan.id);
-
-    // We save to the database
-    this.favoriteRepository.save(currentFavorite);
-    return currentFavorite;
+  addFavoriteLoan(network: Network, user: string, borrower: string, loanId: number) {
+    return this.favorites.add(network, user, { borrower, loanId });
   }
 
-  async removeFavoriteLoan(network: Network, user: string, borrower: string, loanId: number) {
-    const currentFavorite: LoanFavorite = await this.favoriteRepository.findOne({
-      relations: {
-        loans: true,
-      },
-      where: {
-        network,
-        user,
-      },
-    });
-
-    if (!currentFavorite) {
-      return;
-    }
-
-    // We update the raffles
-    currentFavorite.loans = _.differenceWith(
-      currentFavorite.loans,
-      [
-        {
-          borrower,
-          loanId,
-        },
-      ],
-      (el1: Loan, el2: SimpleFavorite) => el1.borrower == el2.borrower && el1.loanId == el2.loanId,
+  removeFavoriteLoan(network: Network, user: string, borrower: string, loanId: number) {
+    return this.favorites.remove(
+      network,
+      user,
+      // The id comes from the query string, hence as a string
+      loan => loan.borrower == borrower && loan.loanId == loanId,
     );
-
-    this.favoriteRepository.save(currentFavorite);
-    return currentFavorite;
   }
 }
 

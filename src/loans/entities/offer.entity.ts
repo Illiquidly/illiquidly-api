@@ -1,8 +1,10 @@
 import { Network } from "../../utils/blockchain/dto/network.dto";
-import { Column, Entity, ManyToOne, PrimaryGeneratedColumn } from "typeorm";
+import { Column, Entity, Index, ManyToOne, PrimaryGeneratedColumn } from "typeorm";
 import { Coin, Loan, Terms } from "./loan.entity";
 import { OfferState } from "../../utils/blockchain/dto/loan-info.dto";
 
+@Index(["network", "globalOfferId"])
+@Index(["lender"])
 @Entity()
 export class Offer {
   @PrimaryGeneratedColumn()

@@ -13,6 +13,7 @@ import { InjectRepository } from "@nestjs/typeorm";
 import { updateInteractedNfts } from "../utils/blockchain/fcdNftQuery";
 import { ConfigType } from "@nestjs/config";
 import { nftContentAPIConfig } from "../utils/configuration";
+import { TokenStore } from "../utils-api/token-store.service";
 import { RedLockService } from "../utils/lock.service";
 
 function toNFTKey(network: string, address: string) {
@@ -29,50 +30,43 @@ export class NftContentService {
     @InjectRepository(WalletContent) private walletContentRepository: Repository<WalletContent>,
     @Inject(nftContentAPIConfig.KEY) contentConfig: ConfigType<typeof nftContentAPIConfig>,
     private readonly redlockService: RedLockService,
+    private readonly tokenStore: TokenStore,
   ) {
     this.nftContentAPIConfig = contentConfig;
   }
 
   async findNfts(network: Network, address: string): Promise<NFTContentResponse> {
-    const currentData: WalletContent = await this.walletContentRepository.findOne({
-      relations: {
-        ownedTokens: {
-          metadata: {
-            attributes: true,
-          },
-        },
-      },
-      where: {
-        network,
-        user: address,
-      },
-    });
-    return this.nftContentQuerierService.mapWalletContentDBForResponse(network, currentData);
+    return this.nftContentQuerierService.mapWalletContentDBForResponse(
+      await this.findWalletContent(network, address),
+    );
+  }
+
+  private async findWalletContent(network: Network, user: string): Promise<WalletContent | null> {
+    const walletContent = await this.walletContentRepository.findOneBy({ network, user });
+    if (!walletContent) return null;
+
+    const rows: { id: number }[] = await this.walletContentRepository.query(
+      `SELECT cw721_token_id AS id FROM wallet_content_owned_tokens_cw721_token
+       WHERE wallet_content_id = ? ORDER BY cw721_token_id`,
+      [walletContent.id],
+    );
+    const ids = rows.map(({ id }) => id);
+    const tokens = await this.tokenStore.findByIds(ids);
+    walletContent.ownedTokens = ids.map(id => tokens.get(id));
+    return walletContent;
   }
 
   async update(network: Network, address: string, mode: UpdateMode): Promise<NFTContentResponse> {
     // First we get the current data
-    let currentData: WalletContent = await this.walletContentRepository.findOne({
-      relations: {
-        ownedTokens: {
-          metadata: {
-            attributes: true,
-          },
-        },
-      },
-      where: {
-        network,
-        user: address,
-      },
-    });
+    let currentData = await this.findWalletContent(network, address);
     if (!currentData) {
       currentData = new WalletContent();
       currentData.network = network;
       currentData.user = address;
     }
     if (
-      currentData?.lastUpdateStartTime &&
-      Date.now() < +currentData?.lastUpdateStartTime + this.nftContentAPIConfig.IDLE_UPDATE_INTERVAL
+      currentData.lastUpdateStartTime &&
+      Date.now() < +currentData.lastUpdateStartTime + this.nftContentAPIConfig.IDLE_UPDATE_INTERVAL
     ) {
       throw new ForbiddenException("Too much requests my girl");
     }
@@ -85,7 +79,7 @@ export class NftContentService {
     this._internalUpdate(network, address, currentData).catch(error =>
       this.logger.error("Error during update", error),
     );
-    return await this.nftContentQuerierService.mapWalletContentDBForResponse(network, currentData);
+    return this.nftContentQuerierService.mapWalletContentDBForResponse(currentData);
   }
 
   async _internalUpdate(network: Network, address: string, data: WalletContent) {
@@ -97,15 +91,7 @@ export class NftContentService {
 
       // We save the updated object to database for the last time
       await this.walletContentRepository.save([data]);
-      console.log("Finished");
     });
-  }
-
-  async sleep(ms: number) {
-    const promise = new Promise(resolve => {
-      setTimeout(resolve, ms);
-    });
-    return promise;
   }
 
   async updateAddress(network: Network, address: string, data: WalletContent) {

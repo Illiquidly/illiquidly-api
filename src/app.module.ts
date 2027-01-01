@@ -1,16 +1,16 @@
-import { MiddlewareConsumer, Module, NestModule } from "@nestjs/common";
-import { NftContentModule } from "./nft-content/nft-content.module";
-import { UtilsModule } from "./utils-api/utils.module";
-import { TradesModule } from "./trades/trades.module";
-import { KnexModule } from "nestjs-knex";
+// First, see the comment there
+import "./utils/crud/crud-config";
 import { RedisModule } from "@liaoliaots/nestjs-redis";
-import { TypeOrmModule } from "@nestjs/typeorm";
-import { typeOrmOptions } from "./utils/typeormOptions";
-import { ChainListenerModule } from "./chain-listener/chain-listener.module";
-import { AppLoggerMiddleware } from "./utils/request-logger";
-import { RafflesModule } from "./raffles/raffle.module";
+import { Module } from "@nestjs/common";
 import { ScheduleModule } from "@nestjs/schedule";
+import { TypeOrmModule } from "@nestjs/typeorm";
+import { ChainListenerModule } from "./chain-listener/chain-listener.module";
+import { NftContentModule } from "./nft-content/nft-content.module";
 import { NftTransferModule } from "./nft-transfers/nft-transfer.module";
+import { RafflesModule } from "./raffles/raffle.module";
+import { TradesModule } from "./trades/trades.module";
+import { UtilsModule } from "./utils-api/utils.module";
+import { typeOrmOptions } from "./utils/typeormOptions";
 
 @Module({
   imports: [
@@ -21,28 +21,16 @@ import { NftTransferModule } from "./nft-transfers/nft-transfer.module";
     RafflesModule,
     ChainListenerModule,
     NftTransferModule,
-    KnexModule.forRoot({
-      config: {
-        client: "mysql2",
-        useNullAsDefault: true,
-        connection: {
-          host: "127.0.0.1",
-          user: "illiquidly",
-          password: "illiquidly",
-          database: "ILLIQUIDLY",
-        },
-      },
-    }),
     RedisModule.forRoot({
+      commonOptions: {
+        host: process.env.REDIS_HOST || "127.0.0.1",
+        port: parseInt(process.env.REDIS_PORT || "6379"),
+      },
       config: [
         { namespace: "lock" },
         { namespace: "default-client" },
-        { namespace: "trade-subscriber" },
-        { namespace: "trade-notification-subscriber" },
-        { namespace: "raffle-subscriber" },
-        { namespace: "raffle-notification-subscriber" },
-        { namespace: "loan-subscriber" },
-        { namespace: "loan-notification-subscriber" },
+        // A connection that subscribes can't be used for anything else
+        { namespace: "contract-subscriber" },
         { namespace: "trade-publisher" },
       ],
     }),
@@ -54,8 +42,4 @@ import { NftTransferModule } from "./nft-transfers/nft-transfer.module";
   controllers: [],
   providers: [],
 })
-export class AppModule implements NestModule {
-  configure(consumer: MiddlewareConsumer): void {
-    consumer.apply(AppLoggerMiddleware).forRoutes("*");
-  }
-}
+export class AppModule {}

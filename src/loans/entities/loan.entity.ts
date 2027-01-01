@@ -2,6 +2,7 @@ import { CW721Token } from "../../utils-api/entities/nft-info.entity";
 import {
   Column,
   Entity,
+  Index,
   JoinColumn,
   JoinTable,
   ManyToMany,
@@ -34,6 +35,8 @@ export class Terms {
   durationInBlocks: number;
 }
 
+@Index(["state", "network"])
+@Index(["listDate"])
 @Entity()
 @Unique("UQ_LOAN", ["network", "borrower", "loanId"])
 export class Loan {

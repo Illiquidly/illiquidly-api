@@ -1,5 +1,13 @@
 import { CW721Token } from "../../utils-api/entities/nft-info.entity";
-import { Column, Entity, JoinColumn, ManyToOne, OneToMany, PrimaryGeneratedColumn } from "typeorm";
+import {
+  Column,
+  Entity,
+  Index,
+  JoinColumn,
+  ManyToOne,
+  OneToMany,
+  PrimaryGeneratedColumn,
+} from "typeorm";
 import { Network } from "../../utils/blockchain/dto/network.dto";
 
 export enum UpdateState {
@@ -8,6 +16,7 @@ export enum UpdateState {
   isUpdating,
 }
 
+@Index(["network", "date"])
 @Entity()
 export class NFTTransferTransaction {
   @PrimaryGeneratedColumn()

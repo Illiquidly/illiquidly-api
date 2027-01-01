@@ -70,6 +70,8 @@ export async function updateInteractedNfts(
   let offset: number = start ?? 0;
   let newestTxIdSeen: number | null = null;
   let lastTxIdSeen: number | null = null;
+  // If it's the first time we query the fcd, we need to add recognized NFTs
+  let addRegisteredNfts = start == null && stop == null;
   while (queryNext) {
     if (hasTimedOut.timeout) {
       return;
@@ -100,11 +102,11 @@ export async function updateInteractedNfts(
     // We query the NFTs from the transaction result and messages
     const [newNfts, lastTxId, newestTxId] = getNftsFromTxList(txToAnalyse, network);
 
-    // If it's the first time we query the fcd, we need to add recognized NFTs
     // This step is done because some minted NFTs don't get recognized in mint, the receiver address is not recorded in the events
-    if (start == null && stop == null) {
+    if (addRegisteredNfts) {
+      addRegisteredNfts = false;
       const registered = await getRegisteredNFTs(network);
-      Object.entries(registered).forEach(([nft]) => newNfts.add(nft));
+      Object.keys(registered).forEach(nft => newNfts.add(nft));
     }
 
     // We add the new interacted NFTs to the list of contracts interacted with.

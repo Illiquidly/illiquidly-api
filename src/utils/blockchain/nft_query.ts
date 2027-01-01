@@ -1,136 +1,88 @@
-import { registeredNftContracts } from "./chains.js";
-import _ from "lodash";
-import { Network } from "./dto/network.dto.js";
-import { localNftList } from "./nft_list.js";
+import { Injectable, Logger } from "@nestjs/common";
 import axios from "axios";
-import { sendIndependentQuery } from "./sendIndependentQuery.js";
-import { CW20Coin, CW721Collection } from "../../utils-api/entities/nft-info.entity.js";
-const camelCaseObjectDeep = require("camelcase-object-deep");
+import { BlockchainCW721Token } from "../../utils-api/dto/nft.dto";
+import { LcdService } from "../lcd/lcd.service";
+import { registeredNftContracts } from "./chains";
+import { Network } from "./dto/network.dto";
+import { localNftList } from "./nft_list";
+import * as camelCaseObjectDeep from "camelcase-object-deep";
 
+@Injectable()
 export class BlockchainNFTQuery {
-  sendQueryFunction: typeof sendIndependentQuery;
-  constructor(sendQueryFunction: typeof sendIndependentQuery = sendIndependentQuery) {
-    this.sendQueryFunction = sendQueryFunction;
+  constructor(private readonly lcd: LcdService) {}
+
+  /** The name and symbol of an NFT collection. */
+  async getContractInfo(
+    network: string,
+    address: string,
+  ): Promise<{ name?: string; symbol?: string }> {
+    return this.lcd.queryLimited(network, address, { contract_info: {} });
   }
 
-  async newCW721Contract(network: Network, nftContractAddress: string): Promise<CW721Collection> {
-    const collection = new CW721Collection();
-    collection.collectionAddress = nftContractAddress;
-    collection.network = network;
-    const contractInfo = await this.getContractInfo(network, nftContractAddress).catch(() => ({}));
-    collection.collectionName = contractInfo?.name;
-    collection.symbol = contractInfo?.symbol;
-    collection.tokens = [];
-
-    return collection;
+  /** The name, symbol and decimals of a CW20 token. */
+  async getTokenInfo(
+    network: string,
+    address: string,
+  ): Promise<{ name: string; symbol: string; decimals: number }> {
+    return this.lcd.queryLimited(network, address, { token_info: {} });
   }
 
-  async newCW20Contract(network: Network, coinAddress: string): Promise<CW20Coin> {
-    const collection = new CW20Coin();
-    collection.coinAddress = coinAddress;
-    collection.network = network;
-    const contractInfo = await this.getContractInfo(network, coinAddress).catch(() => ({}));
-    collection.coinName = contractInfo?.name;
-    collection.symbol = contractInfo?.symbol;
-
-    return collection;
-  }
-
-  async getContractInfo(network: string, nftContractAddress: string): Promise<any> {
-    const nftInfo = await this.sendQueryFunction(network, nftContractAddress, {
-      contract_info: {},
-    });
-
-    return nftInfo;
-  }
-
-  async getAllNFTInfo(network: string, nftContractAddress: string, tokenId: string): Promise<any> {
-    const nftInfo = await this.sendQueryFunction(network, nftContractAddress, {
-      all_nft_info: {
-        token_id: tokenId,
-      },
-    });
-
-    return camelCaseObjectDeep(nftInfo);
-  }
-
-  async getNumTokens(network: string, nftContractAddress: string): Promise<any> {
-    const nftInfo = await this.sendQueryFunction(network, nftContractAddress, {
-      num_tokens: {},
-    });
-
-    return nftInfo;
+  async getAllNFTInfo(
+    network: string,
+    address: string,
+    tokenId: string,
+  ): Promise<{ info?: BlockchainCW721Token }> {
+    return camelCaseObjectDeep(
+      await this.lcd.queryLimited(network, address, {
+        all_nft_info: {
+          token_id: tokenId,
+        },
+      }),
+    );
   }
 
   async getUserTokens(
     network: string,
-    contractAddress: string,
+    address: string,
     userAddress: string,
     limit = 100,
     startAfter?: string,
   ): Promise<string[]> {
-    const { tokens } = await this.sendQueryFunction(network, contractAddress, {
+    const { tokens } = await this.lcd.queryLimited(network, address, {
       tokens: {
         owner: userAddress,
         ...(limit ? { limit } : {}),
         ...(startAfter ? { start_after: startAfter } : {}),
       },
     });
-    return tokens;
-  }
-
-  async getTokens(
-    network: string,
-    contractAddress: string,
-    limit?: number,
-    startAfter?: string,
-  ): Promise<string[]> {
-    const { tokens } = await this.sendQueryFunction(network, contractAddress, {
-      all_tokens: {
-        ...(limit ? { limit } : {}),
-        ...(startAfter ? { start_after: startAfter } : {}),
-      },
-    });
-    return tokens;
-  }
-
-  async getAllTokens(network: string, address: string, limit = 100) {
-    let startAfter: string | undefined;
-    const response: string[][] = [];
-
-    const fetchUserTokensPart = async () => {
-      const result: string[] = await this.getTokens(network, address, limit, startAfter);
-
-      response.push(result);
-
-      startAfter = _.last(result);
-
-      if (startAfter) {
-        await fetchUserTokensPart();
-      }
-    };
-
-    await fetchUserTokensPart();
-
-    return response.flat();
+    return tokens ?? [];
   }
 }
-// This is an offchain query, we don't limit it
-export async function getRegisteredNFTs(network: Network): Promise<any> {
-  let knownNfts: any = {};
 
-  if (localNftList[network]) {
-    knownNfts = localNftList[network];
+const REGISTERED_NFTS_MAX_AGE_MS = 10 * 60 * 1000;
+const REGISTERED_NFTS_TIMEOUT_MS = 10_000;
+
+const logger = new Logger("RegisteredNFTs");
+let remoteNfts: { data: Record<string, object>; fetchedAt: number } | undefined;
+let remoteNftsRequest: Promise<void> | undefined;
+
+/** The known collections of a network, by address. This is an offchain query, we don't limit it. */
+export async function getRegisteredNFTs(network: Network): Promise<Record<string, any>> {
+  if (!remoteNfts || Date.now() - remoteNfts.fetchedAt > REGISTERED_NFTS_MAX_AGE_MS) {
+    remoteNftsRequest ??= axios
+      .get(registeredNftContracts, { timeout: REGISTERED_NFTS_TIMEOUT_MS })
+      .then(({ data }) => {
+        remoteNfts = { data, fetchedAt: Date.now() };
+      })
+      .catch(error => {
+        // The list hardly changes, so the previous one will do until the next try
+        logger.warn(`Couldn't get the registered NFTs: ${error.message}`);
+        remoteNfts = { data: remoteNfts?.data ?? {}, fetchedAt: Date.now() };
+      })
+      .finally(() => {
+        remoteNftsRequest = undefined;
+      });
+    await remoteNftsRequest;
   }
-
-  const remoteNftList = await axios.get(registeredNftContracts);
-
-  if (remoteNftList?.data[network]) {
-    knownNfts = {
-      ...knownNfts,
-      ...remoteNftList?.data[network],
-    };
-  }
-
-  return knownNfts;
+  return { ...localNftList[network], ...remoteNfts.data[network] };
 }

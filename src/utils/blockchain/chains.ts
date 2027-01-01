@@ -1,40 +1,22 @@
 import { Network } from "./dto/network.dto";
-import settenConfig from "./setten-env";
+import "dotenv/config";
 
 export const chains: any = {
   devnet: {
-    URL: "http://localhost:1317",
+    URL: process.env.DEVNET_LCD_URL || "http://localhost:1317",
     chainId: "localterra",
   },
   testnet: {
-    URL: "https://pisco-lcd.terra.dev/",
+    URL: process.env.TESTNET_LCD_URL || "https://pisco-lcd.terra.dev",
     chainID: "pisco-1",
-    /*
-    URL: `https://lcd.pisco.terra.setten.io/${settenConfig.settenProject}/?key=${settenConfig.settenKey}`,
-    axiosObject: {
-      baseURL: `https://lcd.pisco.terra.setten.io/${settenConfig.settenProject}`,
-      params: {
-        key: settenConfig.settenKey,
-      },
-    },
-    */
   },
   classic: {
-    URL: "https://columbus-lcd.terra.dev",
+    URL: process.env.CLASSIC_LCD_URL || "https://columbus-lcd.terra.dev",
     chainID: "columbus-5",
   },
   mainnet: {
-    URL: "https://phoenix-lcd.terra.dev",
+    URL: process.env.MAINNET_LCD_URL || "https://phoenix-lcd.terra.dev",
     chainID: "phoenix-1",
-    /*
-    URL: `https://lcd.phoenix.terra.setten.io/${settenConfig.settenProject}/?key=${settenConfig.settenKey}`,
-    axiosObject: {
-      baseURL: `https://lcd.phoenix.terra.setten.io/${settenConfig.settenProject}`,
-      params: {
-        key: settenConfig.settenKey,
-      },
-    },
-    */
   },
 };
 
@@ -78,10 +60,12 @@ export const fcds: any = {
   mainnet: "https://phoenix-fcd.terra.dev",
 };
 
+/** Without one, new transactions are only found every 30 seconds. */
 export const ws: any = {
-  devnet: "ws://localhost:26657/websocket",
-  testnet: `wss://rpc.pisco.terra.setten.io/${settenConfig.settenProject}/websocket?key=${settenConfig.settenKey}`,
-  mainnet: `wss://rpc.phoenix.terra.setten.io/${settenConfig.settenProject}/websocket?key=${settenConfig.settenKey}`,
+  devnet: process.env.DEVNET_WS_URL || "ws://localhost:26657/websocket",
+  testnet: process.env.TESTNET_WS_URL,
+  mainnet: process.env.MAINNET_WS_URL,
 };
 
-export const registeredNftContracts: any = "https://assets.terra.money/cw721/contracts.json";
+export const registeredNftContracts =
+  process.env.REGISTERED_NFTS_URL || "https://assets.terra.money/cw721/contracts.json";

@@ -1,19 +1,20 @@
-import "dotenv/config";
+import { Injectable } from "@nestjs/common";
+import { LcdService } from "../lcd/lcd.service";
 import { contracts } from "./chains";
 import { Network } from "./dto/network.dto";
-import { sendIndependentQuery } from "./sendIndependentQuery";
-import { BlockChainRaffleInfo } from "./dto/raffle-info.dto";
-const camelCaseObjectDeep = require("camelcase-object-deep");
+import { BlockChainRaffleResponse } from "./dto/raffle-info.dto";
+import * as camelCaseObjectDeep from "camelcase-object-deep";
 
+/** The most that the contract returns at once */
+const TICKETS_PER_QUERY = 100;
+
+@Injectable()
 export class BlockchainRaffleQuery {
-  sendQueryFunction: typeof sendIndependentQuery;
-  constructor(sendQueryFunction: typeof sendIndependentQuery = sendIndependentQuery) {
-    this.sendQueryFunction = sendQueryFunction;
-  }
+  constructor(private readonly lcd: LcdService) {}
 
-  async getRaffleInfo(network: Network, raffleId: number): Promise<BlockChainRaffleInfo> {
+  async getRaffleInfo(network: Network, raffleId: number): Promise<BlockChainRaffleResponse> {
     return camelCaseObjectDeep(
-      await sendIndependentQuery(network, contracts[network].raffle, {
+      await this.lcd.query(network, contracts[network].raffle, {
         raffle_info: {
           raffle_id: raffleId,
         },
@@ -21,37 +22,27 @@ export class BlockchainRaffleQuery {
     );
   }
 
-  async getParticipants(
+  /** The owners of the tickets numbered from `from` up to, but excluding, `to`. */
+  async getTicketOwners(
     network: Network,
     raffleId: number,
-    startAfter = null,
-    limit = 30,
+    from: number,
+    to: number,
   ): Promise<string[]> {
-    return camelCaseObjectDeep(
-      await sendIndependentQuery(network, contracts[network].raffle, {
+    const owners: string[] = [];
+    while (from + owners.length < to) {
+      const next = from + owners.length;
+      const batch: string[] = await this.lcd.query(network, contracts[network].raffle, {
         all_tickets: {
           raffle_id: raffleId,
-          start_after: startAfter,
-          limit,
+          // Tickets are numbered from 0, and this one is excluded
+          start_after: next ? next - 1 : null,
+          limit: TICKETS_PER_QUERY,
         },
-      }),
-    );
-  }
-
-  async getAllParticipants(
-    network: Network,
-    raffleId: number,
-    startAfter = null,
-  ): Promise<string[]> {
-    let allParticipants = [];
-    let nQueried = 0;
-    do {
-      const newParticipants = await this.getParticipants(network, raffleId, startAfter, 100);
-      nQueried = newParticipants.length;
-      startAfter += nQueried;
-      allParticipants = allParticipants.concat(newParticipants);
-    } while (nQueried);
-
-    return allParticipants;
+      });
+      if (!batch.length) break;
+      owners.push(...batch);
+    }
+    return owners;
   }
 }

@@ -9,8 +9,8 @@ import { NotificationChangesService } from "./trades/notification-changes.servic
 
 import { RafflesModule } from "../raffles/raffle.module";
 import { RaffleChangesService } from "./raffles/raffle-changes.service";
-import { RaffleNotificationChangesService } from "./raffles/notification-changes.service";
 
+import { ChangeListenerService } from "./change-listener.service";
 import { WebsocketListenerService } from "./websocket-listener.service";
 import { ConfigModule } from "@nestjs/config";
 
@@ -39,7 +39,6 @@ import { LoansModule } from "../loans/loan.module";
     NotificationChangesService,
 
     RaffleChangesService,
-    RaffleNotificationChangesService,
 
     TriggerDbUpdateService,
     RandomnessProviderService,
@@ -47,6 +46,7 @@ import { LoansModule } from "../loans/loan.module";
     LoanChangesService,
     LoanNotificationChangesService,
 
+    ChangeListenerService,
     WebsocketListenerService,
   ],
 })

@@ -1,19 +1,17 @@
-import "dotenv/config";
+import { Injectable } from "@nestjs/common";
+import { LcdService } from "../lcd/lcd.service";
 import { contracts } from "./chains";
 import { Network } from "./dto/network.dto";
-import { sendIndependentQuery } from "./sendIndependentQuery";
 import { BlockChainTradeInfo } from "./dto/trade-info.dto";
-const camelCaseObjectDeep = require("camelcase-object-deep");
+import * as camelCaseObjectDeep from "camelcase-object-deep";
 
+@Injectable()
 export class BlockchainTradeQuery {
-  sendQueryFunction: typeof sendIndependentQuery;
-  constructor(sendQueryFunction: typeof sendIndependentQuery = sendIndependentQuery) {
-    this.sendQueryFunction = sendQueryFunction;
-  }
+  constructor(private readonly lcd: LcdService) {}
 
   async getTradeInfo(network: Network, tradeId: number): Promise<BlockChainTradeInfo> {
     return camelCaseObjectDeep(
-      await this.sendQueryFunction(network, contracts[network].p2pTrade, {
+      await this.lcd.queryLimited(network, contracts[network].p2pTrade, {
         trade_info: {
           trade_id: tradeId,
         },
@@ -21,9 +19,13 @@ export class BlockchainTradeQuery {
     );
   }
 
-  async getCounterTradeInfo(network: Network, tradeId: number, counterId: number): Promise<any> {
+  async getCounterTradeInfo(
+    network: Network,
+    tradeId: number,
+    counterId: number,
+  ): Promise<BlockChainTradeInfo> {
     return camelCaseObjectDeep(
-      await this.sendQueryFunction(network, contracts[network].p2pTrade, {
+      await this.lcd.queryLimited(network, contracts[network].p2pTrade, {
         counter_trade_info: {
           trade_id: tradeId,
           counter_id: counterId,

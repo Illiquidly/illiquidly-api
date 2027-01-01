@@ -1,125 +1,75 @@
-import { NFTContentResponse } from "./dto/get-nft-content.dto";
-
-import { asyncAction } from "../utils/js/asyncAction.js";
-import { fromIPFSImageURLtoImageURL } from "../utils/blockchain/ipfs";
-import { Network } from "../utils/blockchain/dto/network.dto";
 import { Injectable, Logger } from "@nestjs/common";
+import { uniqBy } from "lodash";
+import { CW721Token } from "../utils-api/entities/nft-info.entity";
 import { UtilsService } from "../utils-api/utils.service";
+import { Network } from "../utils/blockchain/dto/network.dto";
 import { BlockchainNFTQuery } from "../utils/blockchain/nft_query";
-import { QueryLimitService } from "../utils/queryLimit.service";
+import { NFTContentResponse } from "./dto/get-nft-content.dto";
 import { UpdateState, WalletContent } from "./entities/nft-content.entity";
-import { TokenResponse } from "../utils-api/dto/nft.dto";
-import { CW721Token } from "src/utils-api/entities/nft-info.entity";
-
-const camelCaseObjectDeep = require("camelcase-object-deep");
-const _ = require("lodash");
-const pMap = require("p-map");
 
 @Injectable()
 export class NftContentQuerierService {
-  readonly logger = new Logger(NftContentQuerierService.name);
-  nftQuery: BlockchainNFTQuery;
+  private readonly logger = new Logger(NftContentQuerierService.name);
+
   constructor(
     private readonly utilsService: UtilsService,
-    private readonly queryLimitService: QueryLimitService,
-  ) {
-    this.nftQuery = new BlockchainNFTQuery(
-      this.queryLimitService.sendIndependentQuery.bind(this.queryLimitService),
-    );
-  }
+    private readonly nftQuery: BlockchainNFTQuery,
+  ) {}
 
-  async getOneTokenBatchFromNFT(
+  /** All the tokens of a collection that a wallet owns. Those without info are left out. */
+  private async getOwnedTokens(
     network: Network,
-    address: string,
-    nft: string,
-    startAfter: string | undefined = undefined,
-  ) {
-    // We get the token batch
-    const [, tokenBatch] = await asyncAction(
-      this.nftQuery.getUserTokens(network, nft, address, 100, startAfter),
-    );
-
-    /// If we received no token, or an error, we return
-    if (!tokenBatch) {
-      return [];
-    }
-
-    // For all token we just encountered, we load their info from the database
-    // Or from the blockchain if it doesn't exist
-    const [, tokenInfos]: [any, CW721Token[]] = await asyncAction(
-      pMap(tokenBatch, async (id: string) => {
-        const [innerErr, tokenInfo] = await asyncAction(
-          this.utilsService.nftTokenInfoFromDB(network, nft, id),
-        );
-        if (innerErr) {
-          this.logger.log("Error Fetching NFT Info From DB", innerErr);
-        }
-        return tokenInfo;
-      }),
-    );
-    return tokenInfos;
-  }
-
-  async parseTokensFromOneNft(
-    network: Network,
-    address: string,
-    nft: string,
+    owner: string,
+    collection: string,
   ): Promise<CW721Token[]> {
-    let tokens: CW721Token[];
+    const ids = new Set<string>();
     let startAfter: string | undefined;
-    let lastTokens: CW721Token[];
-    let allTokens: CW721Token[] = [];
-    do {
-      lastTokens = tokens;
-      tokens = await this.getOneTokenBatchFromNFT(network, address, nft, startAfter);
-
-      tokens = _.compact(tokens);
-      // If some tokens have been queried, we prepare the next token iteration
-      if (tokens && tokens.length > 0) {
-        startAfter = tokens[tokens.length - 1].tokenId;
-        allTokens = allTokens.concat(tokens);
-      }
-      // We query the blockchain up until :
-      // 1. We have the same result twice
-      // OR
-      // 2. The query returns no result
-    } while (!_.isEqual(lastTokens, tokens) && tokens.length > 0);
-    return allTokens;
+    for (;;) {
+      const batch = await this.nftQuery
+        .getUserTokens(network, collection, owner, 100, startAfter)
+        .catch(error => {
+          this.logger.warn(`Can't list the tokens of ${collection}: ${error.message}`);
+          return [] as string[];
+        });
+      const knownIds = ids.size;
+      batch.forEach(id => ids.add(id));
+      // Some contracts ignore start_after, and always return the same tokens
+      if (ids.size === knownIds) break;
+      startAfter = batch[batch.length - 1];
+    }
+    const tokens = await Promise.all(
+      [...ids].map(id => this.utilsService.nftTokenInfoFromDB(network, collection, id)),
+    );
+    return tokens.filter(token => token);
   }
 
   // We update the tokens associated with all the new nfts that were encountered in the last transactions
   async parseNFTSet(
     data: WalletContent,
     network: Network,
-    nfts: string[],
+    nfts: Iterable<string>,
     address: string,
   ): Promise<void> {
-    await pMap(nfts, async (collectionAddress: string) => {
-      // We first remove all tokens associated with the collection
-      data.ownedTokens =
-        data?.ownedTokens?.filter(token => {
-          return token.collection?.collectionAddress != collectionAddress;
-        }) ?? [];
-
-      // We then add all the tokens associated from the address
-      const newNfts = await this.parseTokensFromOneNft(network, address, collectionAddress);
-      data.ownedTokens = data.ownedTokens.concat(_.compact(newNfts));
-      data.ownedTokens = _.uniqBy(data.ownedTokens, token => `${token.id}-${token.collectionId}`);
-    });
+    await Promise.all(
+      Array.from(nfts, async collectionAddress => {
+        const newTokens = await this.getOwnedTokens(network, address, collectionAddress);
+        // They replace all the tokens that we knew in this collection
+        const otherTokens = (data.ownedTokens ?? []).filter(
+          token => token.collection?.collectionAddress != collectionAddress,
+        );
+        data.ownedTokens = uniqBy([...otherTokens, ...newTokens], token => token.id);
+      }),
+    );
   }
 
-  async mapWalletContentDBForResponse(
-    network: Network,
-    walletContent: WalletContent,
-  ): Promise<NFTContentResponse> {
-    const ownedTokens: TokenResponse[] = await pMap(
-      walletContent?.ownedTokens ?? [],
-      async (token: CW721Token) => this.utilsService.parseTokenDBToResponse(token),
+  mapWalletContentDBForResponse(walletContent?: WalletContent): NFTContentResponse {
+    const ownedTokens = (walletContent?.ownedTokens ?? []).map(token =>
+      this.utilsService.parseTokenDBToResponse(token),
     );
-    const ownedCollections = _.uniqBy(
-      ownedTokens.map(token => ({
-        collectionName: token.collectionName,
-        collectionAddress: token.collectionAddress,
+    const ownedCollections = uniqBy(
+      ownedTokens.map(({ collectionName, collectionAddress }) => ({
+        collectionName,
+        collectionAddress,
       })),
       "collectionAddress",
     );

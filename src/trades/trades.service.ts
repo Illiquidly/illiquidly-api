@@ -1,187 +1,118 @@
-import { Injectable, NotFoundException } from "@nestjs/common";
-import { asyncAction } from "../utils/js/asyncAction";
-import { CounterTradeResponse, TradeResponse, TradeInfoResponse } from "./dto/getTrades.dto";
-import { Network } from "../utils/blockchain/dto/network.dto";
-import { UtilsService } from "../utils-api/utils.service";
-import { QueryLimitService } from "../utils/queryLimit.service";
-import { BlockchainTradeQuery } from "../utils/blockchain/p2pTradeQuery";
-import { BlockchainNFTQuery } from "../utils/blockchain/nft_query";
+import { Injectable } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 import { Repository } from "typeorm";
+import { Asset, AssetResponse, RawCoin } from "../utils-api/dto/nft.dto";
+import { ValuedCoin, ValuedCW20Coin } from "../utils-api/entities/nft-info.entity";
+import { UtilsService } from "../utils-api/utils.service";
+import { ignoreNotFound, orNotFound } from "../utils/blockchain/chainAnswer";
+import { Network } from "../utils/blockchain/dto/network.dto";
 import { BlockChainTradeInfo } from "../utils/blockchain/dto/trade-info.dto";
-import { CounterTrade, Trade, TradeInfoORM } from "./entities/trade.entity";
-import { CW721Collection, ValuedCoin, ValuedCW20Coin } from "../utils-api/entities/nft-info.entity";
+import { BlockchainTradeQuery } from "../utils/blockchain/p2pTradeQuery";
+import { Coalescer, settleAll } from "../utils/concurrency";
 import { formatNiceLuna } from "../utils/js/parseCoin";
-import {
-  Asset,
-  AssetResponse,
-  Coin,
-  CW20Coin,
-  CW721Coin,
-  RawCoin,
-  TokenResponse,
-} from "../utils-api/dto/nft.dto";
-const pMap = require("p-map");
+import { CounterTradeResponse, TradeInfoResponse, TradeResponse } from "./dto/getTrades.dto";
+import { CounterTrade, Trade, TradeInfoORM } from "./entities/trade.entity";
+
+/** What an update can reuse of the trade info that it replaces */
+const TRADE_INFO_COINS = { coinAssets: true, cw20Assets: true };
 
 @Injectable()
 export class TradesService {
-  tradeQuery: BlockchainTradeQuery;
-  nftQuery: BlockchainNFTQuery;
+  private readonly tradeUpdates = new Coalescer<Trade>();
+  private readonly counterTradeUpdates = new Coalescer<CounterTrade>();
+
   constructor(
     @InjectRepository(Trade) private tradesRepository: Repository<Trade>,
     @InjectRepository(CounterTrade) private counterTradesRepository: Repository<CounterTrade>,
-    @InjectRepository(TradeInfoORM) private tradeInfoRepository: Repository<TradeInfoORM>,
-    @InjectRepository(CW721Collection) private collectionRepository: Repository<CW721Collection>,
+    @InjectRepository(ValuedCoin) private coinRepository: Repository<ValuedCoin>,
+    @InjectRepository(ValuedCW20Coin) private cw20Repository: Repository<ValuedCW20Coin>,
     private readonly utilsService: UtilsService,
-    private readonly queryLimitService: QueryLimitService,
-  ) {
-    this.tradeQuery = new BlockchainTradeQuery(
-      this.queryLimitService.sendIndependentQuery.bind(this.queryLimitService),
-    );
-
-    this.nftQuery = new BlockchainNFTQuery(
-      this.queryLimitService.sendIndependentQuery.bind(this.queryLimitService),
-    );
-  }
-
-  private async queryDistantTradeAndParseForDB(network: Network, tradeId: number): Promise<Trade> {
-    // We try to query the trade on_chain directly :
-    const [queryErr, distantTradeInfo]: [any, BlockChainTradeInfo] = await asyncAction(
-      this.tradeQuery.getTradeInfo(network, tradeId),
-    );
-    if (queryErr) {
-      throw new NotFoundException("Trade Not Found");
-    }
-    // We parse the new queried object for the database
-
-    return {
-      id: null,
-      network,
-      tradeId,
-      tradeInfo: await this.mapDistantTradeToDB(network, distantTradeInfo),
-      nftsWanted: await Promise.all(
-        distantTradeInfo.additionalInfo.nftsWanted.map(
-          async (collectionAddress): Promise<CW721Collection> => {
-            // First we see if the collection exists in the contract
-            const [err, collection] = await asyncAction(
-              this.collectionRepository.findOneBy({ collectionAddress, network }),
-            );
-            if (!err && collection) {
-              return collection;
-            }
-            const newCollection = await this.nftQuery.newCW721Contract(network, collectionAddress);
-            await this.collectionRepository.save([newCollection]);
-            return newCollection;
-          },
-        ),
-      ),
-      counterTrades: undefined,
-      tradeFavorites: undefined,
-    };
-  }
-
-  private async queryDistantCounterTradeAndParseForDB(
-    network: Network,
-    tradeId: number,
-    counterTradeId: number,
-  ): Promise<CounterTrade> {
-    // We try to query the counter_trade on_chain directly :
-    const [queryErr, distantCounterTradeInfo] = await asyncAction(
-      this.tradeQuery.getCounterTradeInfo(network, tradeId, counterTradeId),
-    );
-    if (queryErr) {
-      throw new NotFoundException("Counter Trade Not Found");
-    }
-
-    // We save the new queried trade Info To the database
-    return {
-      id: null,
-      network,
-      counterTradeId,
-      tradeInfo: await this.mapDistantTradeToDB(network, distantCounterTradeInfo),
-      trade: null,
-    };
-  }
+    private readonly tradeQuery: BlockchainTradeQuery,
+  ) {}
 
   // When updating a trade directly from the Blockchain, you want to update their tradeInfo only
-  async updateTrade(network: Network, tradeId: number) {
-    const [, tradeInfo]: [any, Trade] = await asyncAction(
-      this.tradesRepository.findOne({
-        relations: { tradeInfo: true, counterTrades: true },
-        where: { tradeId, network },
-      }),
-    );
+  updateTrade(network: Network, tradeId: number): Promise<Trade> {
+    return this.tradeUpdates.run(`${network}/${tradeId}`, async () => {
+      // We query the brand new on-chain info
+      const [savedTrade, distantTradeInfo] = await Promise.all([
+        this.tradesRepository.findOne({
+          relations: { tradeInfo: TRADE_INFO_COINS, counterTrades: true },
+          where: { tradeId, network },
+        }),
+        orNotFound(this.tradeQuery.getTradeInfo(network, tradeId), "Trade Not Found"),
+      ]);
+      const [tradeInfo, nftsWanted] = await Promise.all([
+        this.mapDistantTradeToDB(network, distantTradeInfo, savedTrade?.tradeInfo),
+        Promise.all(
+          distantTradeInfo.additionalInfo.nftsWanted.map(address =>
+            this.utilsService.collectionInfo(network, address),
+          ),
+        ),
+      ]);
 
-    // We query the brand new on-chain info
-    const tradeDBObject = await this.queryDistantTradeAndParseForDB(network, tradeId);
-    // We assign the old id to the new object, to save it in place
-    tradeDBObject.id = tradeInfo?.id;
-    tradeDBObject.counterTrades = tradeInfo?.counterTrades ?? [];
-
-    // We try to update the trade. If the trade already exists, we don't care
-    // This is a workaround, because we don't have functionnal lock
-    await asyncAction(this.tradesRepository.save(tradeDBObject));
-
-    // We delete the old tradeInfo, or it cloggs the memory for nothing
-    if (tradeInfo?.tradeInfo) {
-      await this.tradeInfoRepository.remove(tradeInfo?.tradeInfo);
-    }
-    return tradeDBObject;
+      // We save it in place, and leave the counter trades alone
+      const trade = { id: savedTrade?.id, network, tradeId, tradeInfo, nftsWanted } as Trade;
+      await this.tradesRepository.save(trade);
+      await this.removeReplacedCoins(savedTrade?.tradeInfo, tradeInfo);
+      trade.counterTrades = savedTrade?.counterTrades ?? [];
+      return trade;
+    });
   }
 
-  async updateTradeAndCounterTrades(network: Network, tradeId: number) {
-    // We start by updating the trade.
-    const tradeInfo = await this.updateTrade(network, tradeId);
-
-    // Then we update every counterTrade associated with the trade in the database
-    await pMap(tradeInfo.counterTrades, async (counterTrade: CounterTrade) =>
-      asyncAction(this.updateCounterTrade(network, tradeId, counterTrade.counterTradeId)),
+  /** Updates a trade and its counter trades, including those that aren't in the database yet. */
+  async updateTradeAndCounterTrades(
+    network: Network,
+    tradeId: number,
+    newCounterTradeIds: number[] = [],
+  ): Promise<void> {
+    const { counterTrades } = await this.updateTrade(network, tradeId);
+    const ids = new Set([...newCounterTradeIds, ...counterTrades.map(c => c.counterTradeId)]);
+    await settleAll(
+      [...ids].map(id => this.updateCounterTrade(network, tradeId, id).catch(ignoreNotFound)),
     );
   }
 
-  async updateCounterTrade(
+  updateCounterTrade(
     network: Network,
     tradeId: number,
     counterTradeId: number,
   ): Promise<CounterTrade> {
-    const [, counterTradeInfo] = await asyncAction(
-      this.counterTradesRepository.findOne({
-        relations: { tradeInfo: true, trade: true },
-        where: { network, trade: { tradeId }, counterTradeId },
-      }),
-    );
+    return this.counterTradeUpdates.run(`${network}/${tradeId}/${counterTradeId}`, async () => {
+      const [savedCounterTrade, distantInfo] = await Promise.all([
+        this.counterTradesRepository.findOne({
+          relations: { tradeInfo: TRADE_INFO_COINS, trade: true },
+          where: { network, trade: { tradeId }, counterTradeId },
+        }),
+        orNotFound(
+          this.tradeQuery.getCounterTradeInfo(network, tradeId, counterTradeId),
+          "Counter Trade Not Found",
+        ),
+      ]);
 
-    const counterTradeDBObject: CounterTrade = await this.queryDistantCounterTradeAndParseForDB(
-      network,
-      tradeId,
-      counterTradeId,
-    );
-
-    // We assign the old id to the new object, to save it in place
-    counterTradeDBObject.id = counterTradeInfo?.id;
-    counterTradeDBObject.trade = counterTradeInfo?.trade;
-
-    // We try to get the associated trade if it exists in the database
-    if (!counterTradeDBObject?.trade) {
-      // We query the database to look for the corresponding trade
-      const [, tradeInfo] = await asyncAction(
-        this.tradesRepository.findOneBy({ network, tradeId }),
-      );
-      if (tradeInfo) {
-        // If it was already registered, we can simply save it
-        counterTradeDBObject.trade = tradeInfo;
-      } else {
-        // If it was not in the database, we have to look else-where
-        counterTradeDBObject.trade = await this.updateTrade(network, tradeId);
-      }
-    }
-    await this.counterTradesRepository.save(counterTradeDBObject);
-    return counterTradeDBObject;
+      const counterTrade: CounterTrade = {
+        id: savedCounterTrade?.id,
+        network,
+        counterTradeId,
+        tradeInfo: await this.mapDistantTradeToDB(
+          network,
+          distantInfo,
+          savedCounterTrade?.tradeInfo,
+        ),
+        // If the trade is not in the database, we have to look else-where
+        trade:
+          savedCounterTrade?.trade ??
+          (await this.tradesRepository.findOneBy({ network, tradeId })) ??
+          (await this.updateTrade(network, tradeId)),
+      };
+      await this.counterTradesRepository.save(counterTrade);
+      await this.removeReplacedCoins(savedCounterTrade?.tradeInfo, counterTrade.tradeInfo);
+      return counterTrade;
+    });
   }
 
   async getTradeById(network: Network, tradeId: number): Promise<TradeResponse> {
     const tradeDBObject = await this.updateTrade(network, tradeId);
-    return await this.parseTradeDBToResponse(network, tradeDBObject);
+    return this.parseTradeDBToResponse(network, tradeDBObject);
   }
 
   async getCounterTradeById(
@@ -190,71 +121,75 @@ export class TradesService {
     counterTradeId: number,
   ): Promise<CounterTradeResponse> {
     const counterTradeDBObject = await this.updateCounterTrade(network, tradeId, counterTradeId);
-    // Now we return the database response
-    return await this.parseCounterTradeDBToResponse(network, counterTradeDBObject);
+    return this.parseCounterTradeDBToResponse(network, counterTradeDBObject);
   }
 
-  async mapDistantTradeToDB(
+  /** Takes the place of `savedInfo`, if there is one. */
+  private async mapDistantTradeToDB(
     network: Network,
     tradeInfo: BlockChainTradeInfo,
-    tradeInfoORM: TradeInfoORM = new TradeInfoORM(),
+    savedInfo?: TradeInfoORM,
   ): Promise<TradeInfoORM> {
-    // First we get the objects corresponding to the NFTs Wanted :
+    const { additionalInfo } = tradeInfo;
+    const assets = tradeInfo.associatedAssets;
 
+    const tradeInfoORM = new TradeInfoORM();
+    tradeInfoORM.id = savedInfo?.id;
     tradeInfoORM.owner = tradeInfo.owner;
-    tradeInfoORM.time = new Date(parseInt(tradeInfo.additionalInfo.time) / 1000000);
-    tradeInfoORM.lastCounterId = tradeInfo.lastCounterId;
-    tradeInfoORM.ownerComment = tradeInfo.additionalInfo.ownerComment?.comment;
-    tradeInfoORM.ownerCommentTime = tradeInfo.additionalInfo.ownerComment?.time
-      ? new Date(parseInt(tradeInfo.additionalInfo.ownerComment?.time) / 1000000)
-      : null;
-    (tradeInfoORM.traderComment = tradeInfo.additionalInfo.traderComment?.comment),
-      (tradeInfoORM.traderCommentTime = tradeInfo.additionalInfo.traderComment?.time
-        ? new Date(parseInt(tradeInfo.additionalInfo.traderComment?.time) / 1000000)
-        : null);
+    tradeInfoORM.time = toDate(additionalInfo.time);
+    tradeInfoORM.lastCounterId = tradeInfo.lastCounterId ?? null;
+    tradeInfoORM.ownerComment = additionalInfo.ownerComment?.comment ?? null;
+    tradeInfoORM.ownerCommentTime = toDate(additionalInfo.ownerComment?.time);
+    tradeInfoORM.traderComment = additionalInfo.traderComment?.comment ?? null;
+    tradeInfoORM.traderCommentTime = toDate(additionalInfo.traderComment?.time);
     tradeInfoORM.state = tradeInfo.state;
-    tradeInfoORM.acceptedCounterTradeId = tradeInfo.acceptedInfo?.counterId;
+    tradeInfoORM.acceptedCounterTradeId = tradeInfo.acceptedInfo?.counterId ?? null;
     tradeInfoORM.assetsWithdrawn = tradeInfo.assetsWithdrawn;
-    // Difficult fields
-    tradeInfoORM.coinAssets = tradeInfo.associatedAssets
-      .filter((asset: Asset) => !!asset.coin)
-      .map((asset: Coin) => {
-        const coin = new ValuedCoin();
-        coin.id = null;
-        coin.amount = asset.coin.amount;
-        coin.denom = asset.coin.denom;
-        coin.network = network;
-        return coin;
-      });
-    tradeInfoORM.cw20Assets = await pMap(
-      tradeInfo.associatedAssets.filter((asset: Asset) => !!asset.cw20Coin),
-      async (asset: CW20Coin) => {
-        const coin = new ValuedCW20Coin();
-        coin.id = null;
-        coin.amount = asset.cw20Coin.amount;
-        coin.cw20Coin = await this.utilsService.CW20CoinInfo(network, asset.cw20Coin.address);
-        return coin;
-      },
-    );
-    tradeInfoORM.cw721Assets = await pMap(
-      tradeInfo.associatedAssets.filter((asset: Asset) => !!asset.cw721Coin),
-      async (asset: CW721Coin) => {
-        const token = await this.utilsService.nftTokenInfoFromDB(
-          network,
-          asset.cw721Coin.address,
-          asset.cw721Coin.tokenId,
-        );
-        return token;
-      },
-    );
-    tradeInfoORM.cw1155Assets = JSON.stringify(
-      tradeInfo.associatedAssets.filter((asset: Asset) => asset.cw1155Coin),
-    );
-
+    tradeInfoORM.cw1155Assets = JSON.stringify(assets.filter((asset: Asset) => asset.cw1155Coin));
     tradeInfoORM.whitelistedUsers = JSON.stringify(tradeInfo.whitelistedUsers);
-    tradeInfoORM.tokensWanted = JSON.stringify(tradeInfo.additionalInfo.tokensWanted);
-    tradeInfoORM.tradePreview = JSON.stringify(tradeInfo.additionalInfo.tradePreview);
+    tradeInfoORM.tokensWanted = JSON.stringify(additionalInfo.tokensWanted);
+    tradeInfoORM.tradePreview = JSON.stringify(additionalInfo.tradePreview);
+
+    // Coins that didn't change keep their row
+    const savedCoins = [...(savedInfo?.coinAssets ?? [])];
+    tradeInfoORM.coinAssets = assets
+      .filter(asset => asset.coin)
+      .map(({ coin: { amount, denom } }) => {
+        const index = savedCoins.findIndex(c => c.amount === amount && c.denom === denom);
+        if (index >= 0) return savedCoins.splice(index, 1)[0];
+        return Object.assign(new ValuedCoin(), { id: null, amount, denom, network });
+      });
+    const savedCw20Coins = [...(savedInfo?.cw20Assets ?? [])];
+    const savedTokens = assets
+      .filter(asset => asset.cw721Coin)
+      .map(({ cw721Coin: { address, tokenId } }) =>
+        this.utilsService.nftTokenInfoFromDB(network, address, tokenId),
+      );
+    const cw20Coins = assets
+      .filter(asset => asset.cw20Coin)
+      .map(async ({ cw20Coin: { amount, address } }) => {
+        const cw20Coin = await this.utilsService.CW20CoinInfo(network, address);
+        const index = savedCw20Coins.findIndex(
+          c => c.amount === amount && c.cw20Coin?.id === cw20Coin?.id,
+        );
+        if (index >= 0) return savedCw20Coins.splice(index, 1)[0];
+        return Object.assign(new ValuedCW20Coin(), { id: null, amount, cw20Coin });
+      });
+    // A token that can't be found anywhere has no row to refer to
+    tradeInfoORM.cw721Assets = (await Promise.all(savedTokens)).filter(token => token);
+    tradeInfoORM.cw20Assets = await Promise.all(cw20Coins);
     return tradeInfoORM;
+  }
+
+  /** Deletes the coins that an update left without trade. */
+  private async removeReplacedCoins(before: TradeInfoORM | undefined, after: TradeInfoORM) {
+    if (!before) return;
+    const isReplaced = (kept: { id: number }[]) => (coin: { id: number }) =>
+      !kept.some(({ id }) => id === coin.id);
+    const coins = before.coinAssets.filter(isReplaced(after.coinAssets));
+    const cw20Coins = before.cw20Assets.filter(isReplaced(after.cw20Assets));
+    if (coins.length) await this.coinRepository.remove(coins);
+    if (cw20Coins.length) await this.cw20Repository.remove(cw20Coins);
   }
 
   async parseTradeDBToResponse(network: Network, trade: Trade): Promise<TradeResponse> {
@@ -262,10 +197,7 @@ export class TradesService {
       network,
       trade.tradeInfo,
     );
-    const nftsWanted = trade?.nftsWanted?.map(nft => {
-      nft.tokens = undefined;
-      return nft;
-    });
+    const nftsWanted = trade.nftsWanted;
     tradeInfo.additionalInfo.nftsWanted = nftsWanted;
     tradeInfo.additionalInfo.lookingFor = (tradeInfo.additionalInfo.tokensWanted ?? []).map(token =>
       coinToRawCoin(token),
@@ -305,34 +237,17 @@ export class TradesService {
     tradeInfo: TradeInfoORM,
   ): Promise<TradeInfoResponse> {
     // We fetch metadata for the associated assets :
-    let associatedAssets: AssetResponse[] = (tradeInfo.coinAssets ?? []).map((coin: ValuedCoin) => {
-      if (coin.denom != "uluna") {
-        return {
-          coin,
-        };
-      }
-      const asset = formatNiceLuna(coin.amount);
-      coin.amount = asset.amount;
-      return {
-        coin,
-      };
-    });
-    associatedAssets = associatedAssets.concat(
-      tradeInfo.cw20Assets ??
-        [].map(cw20Coin => {
-          return {
-            cw20Coin,
-          };
-        }),
+    const coins: AssetResponse[] = (tradeInfo.coinAssets ?? []).map(coin => ({
+      coin: coin.denom == "uluna" ? { ...coin, amount: formatNiceLuna(coin.amount).amount } : coin,
+    }));
+    const associatedAssets = coins.concat(
+      // Clients get these as they are in the database, unlike the others
+      (tradeInfo.cw20Assets ?? []) as any[],
+      (tradeInfo.cw721Assets ?? []).map(asset => ({
+        cw721Coin: this.utilsService.parseTokenDBToResponse(asset),
+      })),
+      JSON.parse(tradeInfo.cw1155Assets) ?? [],
     );
-    associatedAssets = associatedAssets.concat(
-      (tradeInfo.cw721Assets ?? []).map(asset => {
-        return {
-          cw721Coin: this.utilsService.parseTokenDBToResponse(asset),
-        };
-      }),
-    );
-    associatedAssets = associatedAssets.concat(JSON.parse(tradeInfo.cw1155Assets) ?? []);
     // We don't want all the collections NFTs here, that's a bit heavy
     const tokensWanted = JSON.parse(tradeInfo.tokensWanted);
     const tradePreview = await this.utilsService.parseTokenPreview(network, tradeInfo.tradePreview);
@@ -379,4 +294,9 @@ export function coinToRawCoin(token: AssetResponse): RawCoin {
       amount: token.cw20Coin.amount,
     };
   }
+}
+
+/** The blockchain gives times in nanoseconds. */
+function toDate(time?: string): Date | null {
+  return time ? new Date(parseInt(time) / 1000000) : null;
 }

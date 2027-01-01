@@ -2,6 +2,7 @@ import { CW721Token, ValuedCoin, ValuedCW20Coin } from "../../utils-api/entities
 import {
   Column,
   Entity,
+  Index,
   JoinColumn,
   JoinTable,
   ManyToMany,
@@ -13,8 +14,9 @@ import {
   Unique,
 } from "typeorm";
 import { Network } from "../../utils/blockchain/dto/network.dto";
-import { TokenResponse } from "src/utils-api/dto/nft.dto";
+import { TokenResponse } from "../../utils-api/dto/nft.dto";
 
+@Index(["user"])
 @Entity()
 @Unique("UQ_PARTICIPATION_PER_TRADE", ["raffleId", "user"])
 export class Participant {
@@ -37,6 +39,8 @@ export class Participant {
   raffle: Relation<Raffle>;
 }
 
+@Index(["state", "raffleStartDate"])
+@Index(["owner"])
 @Entity()
 @Unique("UQ_TRADES", ["network", "raffleId"])
 export class Raffle {

@@ -1,7 +1,7 @@
 import { Transform } from "class-transformer";
 
 import { IsInt } from "class-validator";
-import { AssetResponse } from "src/utils-api/dto/nft.dto";
+import { AssetResponse } from "../../utils-api/dto/nft.dto";
 import { CW721Collection } from "../../utils-api/entities/nft-info.entity";
 import { Network } from "../../utils/blockchain/dto/network.dto";
 import { CounterTrade, Trade } from "../entities/trade.entity";

@@ -1,73 +1,41 @@
-<p align="center">
-  <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="200" alt="Nest Logo" /></a>
-</p>
+# Illiquidlabs API
 
-[circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
-[circleci-url]: https://circleci.com/gh/nestjs/nest
+The API behind the Illiquidlabs marketplace: trades, raffles, loans, NFT collections and wallet contents on Terra. It keeps a MySQL copy of what the contracts hold, and updates it as transactions come in.
 
-  <p align="center">A progressive <a href="http://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications.</p>
-    <p align="center">
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/dm/@nestjs/common.svg" alt="NPM Downloads" /></a>
-<a href="https://circleci.com/gh/nestjs/nest" target="_blank"><img src="https://img.shields.io/circleci/build/github/nestjs/nest/master" alt="CircleCI" /></a>
-<a href="https://coveralls.io/github/nestjs/nest?branch=master" target="_blank"><img src="https://coveralls.io/repos/github/nestjs/nest/badge.svg?branch=master#9" alt="Coverage" /></a>
-<a href="https://discord.gg/G7Qnnhy" target="_blank"><img src="https://img.shields.io/badge/discord-online-brightgreen.svg" alt="Discord"/></a>
-<a href="https://opencollective.com/nest#backer" target="_blank"><img src="https://opencollective.com/nest/backers/badge.svg" alt="Backers on Open Collective" /></a>
-<a href="https://opencollective.com/nest#sponsor" target="_blank"><img src="https://opencollective.com/nest/sponsors/badge.svg" alt="Sponsors on Open Collective" /></a>
-  <a href="https://paypal.me/kamilmysliwiec" target="_blank"><img src="https://img.shields.io/badge/Donate-PayPal-ff3f59.svg"/></a>
-    <a href="https://opencollective.com/nest#sponsor"  target="_blank"><img src="https://img.shields.io/badge/Support%20us-Open%20Collective-41B883.svg" alt="Support us"></a>
-  <a href="https://twitter.com/nestframework" target="_blank"><img src="https://img.shields.io/twitter/follow/nestframework.svg?style=social&label=Follow"></a>
-</p>
-  <!--[![Backers on Open Collective](https://opencollective.com/nest/backers/badge.svg)](https://opencollective.com/nest#backer)
-  [![Sponsors on Open Collective](https://opencollective.com/nest/sponsors/badge.svg)](https://opencollective.com/nest#sponsor)-->
+## Run
 
-## Description
-
-[Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
-
-## Installation
+Needs Node 16 or later, MySQL 8 and Redis 6.2 or later. `docker-compose up -d` starts the last two.
 
 ```bash
-$ npm install
+npm ci
+cp .env.example .env   # every setting is in there
+npm run build
+npm run start:prod
 ```
 
-## Running the app
+The documentation of the endpoints is served at `/`.
 
-```bash
-# development
-$ npm run start
+On startup, TypeORM updates the database schema to match the entities (`synchronize`).
 
-# watch mode
-$ npm run start:dev
+## How requests are answered
 
-# production mode
-$ npm run start:prod
-```
+1. `ResponseCache` answers repeated GETs from memory. Any write made by this process empties it, and entries last 2 seconds at most.
+2. `PagedCrudService` finds the ids of the page with only the joins that the filters need, then `RelationLoader` loads each collection with its own query.
+3. `TokenStore` keeps NFTs in memory, as their metadata doesn't change.
+
+`PATCH` endpoints read the current state from the blockchain, and save it.
+
+## How the database follows the blockchain
+
+A websocket message, or a timer every 30 seconds, asks `ChangeListenerService` to update a contract. `TxFeedService` finds the transactions that aren't in the Redis set of those done, and the handlers in `chain-listener/` update what they touched.
+
+`LcdService` makes all the queries to the Terra nodes. Those for trades and NFTs are limited to 9 per second; users go before background updates.
+
+Run a single instance: the caches and the locks live in the process, and each instance would follow the blockchain on its own.
 
 ## Test
 
 ```bash
-# unit tests
-$ npm run test
-
-# e2e tests
-$ npm run test:e2e
-
-# test coverage
-$ npm run test:cov
+npm test
+TEST_MYSQL_DATABASE=scratch npm test   # adds the database tests. Empties that database!
 ```
-
-## Support
-
-Nest is an MIT-licensed open source project. It can grow thanks to the sponsors and support by the amazing backers. If you'd like to join them, please [read more here](https://docs.nestjs.com/support).
-
-## Stay in touch
-
-- Author - [Kamil Myśliwiec](https://kamilmysliwiec.com)
-- Website - [https://nestjs.com](https://nestjs.com/)
-- Twitter - [@nestframework](https://twitter.com/nestframework)
-
-## License
-
-Nest is [MIT licensed](LICENSE).

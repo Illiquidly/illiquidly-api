@@ -1,11 +1,12 @@
-import { Injectable, NotFoundException } from "@nestjs/common";
+import { Injectable, Logger, NotFoundException } from "@nestjs/common";
+import { InjectRepository } from "@nestjs/typeorm";
+import { truncate } from "lodash";
+import { Repository } from "typeorm";
 import { Network } from "../utils/blockchain/dto/network.dto";
-
-import { asyncAction } from "../utils/js/asyncAction";
-
-import { BlockchainNFTQuery, getRegisteredNFTs } from "../utils/blockchain/nft_query.js";
-
-import { QueryLimitService } from "../utils/queryLimit.service";
+import { fromIPFSImageURLtoImageURL } from "../utils/blockchain/ipfs";
+import { BlockchainNFTQuery, getRegisteredNFTs } from "../utils/blockchain/nft_query";
+import { Coalescer } from "../utils/concurrency";
+import { BlockchainCW721Token, NFTAttribute, TokenResponse } from "./dto/nft.dto";
 import {
   CW20Coin,
   CW721Collection,
@@ -13,79 +14,72 @@ import {
   CW721TokenAttribute,
   CW721TokenMetadata,
 } from "./entities/nft-info.entity";
-import { InjectRepository } from "@nestjs/typeorm";
-import { Repository } from "typeorm";
-import { fromIPFSImageURLtoImageURL } from "../utils/blockchain/ipfs";
+import { TokenStore } from "./token-store.service";
 
-import { BlockchainCW721Token, NFTAttribute, TokenResponse } from "./dto/nft.dto";
-const _ = require("lodash");
+const MAX_NAME_LENGTH = 28;
 
 @Injectable()
 export class UtilsService {
-  nftQuery: BlockchainNFTQuery;
+  private readonly logger = new Logger(UtilsService.name);
+  private readonly tokenSaves = new Coalescer<CW721Token>();
+  private readonly collectionSaves = new Coalescer<CW721Collection>();
+  private readonly coinSaves = new Coalescer<CW20Coin | null>();
+  private readonly registrations = new Coalescer<void>();
 
   constructor(
     @InjectRepository(CW721Collection) private collectionRepository: Repository<CW721Collection>,
-    @InjectRepository(CW20Coin) private tokenRepository: Repository<CW20Coin>,
+    @InjectRepository(CW20Coin) private coinRepository: Repository<CW20Coin>,
     @InjectRepository(CW721Token) private NFTTokenRepository: Repository<CW721Token>,
     @InjectRepository(CW721TokenMetadata)
     private tokenMetadataRepository: Repository<CW721TokenMetadata>,
-    private readonly queryLimitService: QueryLimitService,
-  ) {
-    this.nftQuery = new BlockchainNFTQuery(
-      this.queryLimitService.sendIndependentQuery.bind(this.queryLimitService),
-    );
-  }
+    private readonly tokenStore: TokenStore,
+    private readonly nftQuery: BlockchainNFTQuery,
+  ) {}
 
   async registeredNFTs(network: Network) {
-    const [err, knownNfts] = await asyncAction(getRegisteredNFTs(network));
-
-    if (!err) {
-      // We save those nft information to the NFT db if there was no error
-      Object.entries(knownNfts).forEach(async ([key]: [string, any]) => {
-        const [, newCollection] = await asyncAction(this.nftQuery.newCW721Contract(network, key));
-        if (newCollection) {
-          await asyncAction(this.collectionRepository.save([newCollection]));
-        }
-      });
-    }
-
+    const knownNfts = await getRegisteredNFTs(network);
+    // We don't wait for this, it may have to query every collection
+    this.registrations
+      .run(network, () => this.saveMissingCollections(network, Object.keys(knownNfts)))
+      .catch(error => this.logger.error("Error when saving the registered NFTs", error));
     return knownNfts;
   }
 
-  async registeredNFTAddresses(network: Network) {
-    return Object.keys(await this.registeredNFTs(network));
+  private async saveMissingCollections(network: Network, addresses: string[]): Promise<void> {
+    const collections = await this.collectionRepository.find({
+      select: { id: true, collectionAddress: true },
+      where: { network },
+    });
+    const saved = new Set(collections.map(({ collectionAddress }) => collectionAddress));
+    await Promise.all(
+      addresses
+        .filter(address => !saved.has(address))
+        .map(address => this.collectionInfo(network, address)),
+    );
   }
 
+  /** The info of a token, from the database if it's there, or else from the chain. Null if it's nowhere. */
   async nftTokenInfoFromDB(
     network: Network,
     address: string,
     tokenId: string,
-  ): Promise<CW721Token> {
-    // First we see if the collection exists in the contract
-    const [err, nftInfo] = await asyncAction(this.findOneTokenInDB(network, address, tokenId));
+  ): Promise<CW721Token | null> {
+    const savedToken = await this.tokenStore.findByRef(network, address, tokenId);
+    if (savedToken) return savedToken;
 
-    // If this info has been found in the database and they have a collection Name we simply return it
-    if (!err && nftInfo) {
-      return nftInfo;
+    try {
+      return await this.tokenSaves.run(`${network}/${address}/${tokenId}`, async () => {
+        // Someone may have saved it while this was waiting
+        const token =
+          (await this.tokenStore.findByRef(network, address, tokenId)) ??
+          (await this.saveNewTokenInfo(network, address, tokenId));
+        this.tokenStore.remember(token);
+        return token;
+      });
+    } catch (error) {
+      this.logger.warn(`No info for token ${tokenId} of ${address}: ${error.message}`);
+      return this.tokenStore.findByRef(network, address, tokenId);
     }
-
-    // Else we create a new Contract Info and save it to the database
-    const [newErr, newNFTInfo] = await asyncAction(
-      this.saveNewTokenInfo(network, address, tokenId),
-    );
-
-    // If there is no error, we return the saved object
-    if (!newErr) {
-      return newNFTInfo;
-    }
-
-    // If there is an error, we try to query the information one more time from the database (that may happen when the api saves two info at a time)
-    const [_storedErr, storedNFTInfo] = await asyncAction(
-      this.findOneTokenInDB(network, address, tokenId),
-    );
-
-    return storedNFTInfo;
   }
 
   /// This function is used to load and cache Token info variables
@@ -94,204 +88,97 @@ export class UtilsService {
     return this.parseTokenDBToResponse(nftInfo);
   }
 
-  async findOneTokenInDB(network: Network, address: string, tokenId: string): Promise<CW721Token> {
-    return this.NFTTokenRepository.findOne({
-      relations: {
-        collection: true,
-        metadata: {
-          attributes: true,
-        },
-      },
-      where: {
-        tokenId,
-        collection: {
-          collectionAddress: address,
-        },
-      },
-    });
-  }
-
-  async saveNewTokenInfo(network: Network, address: string, tokenId: string): Promise<CW721Token> {
-    // Else we query it from the lcd
-    const [error, { info: distantNFTInfo }]: [any, { info: BlockchainCW721Token }] =
-      await asyncAction(this.nftQuery.getAllNFTInfo(network, address, tokenId));
-
-    if (error || !distantNFTInfo) {
+  private async saveNewTokenInfo(
+    network: Network,
+    address: string,
+    tokenId: string,
+  ): Promise<CW721Token> {
+    const { info } = await this.nftQuery.getAllNFTInfo(network, address, tokenId);
+    if (!info) {
       throw new NotFoundException("Error when querying the token info");
     }
 
-    // We parse it to fit in the database
-    const tokenDBObject: CW721Token = await this.parseDistantTokenToDB(tokenId, distantNFTInfo);
-    // Save it in the database with its collection ?
-    tokenDBObject.collection = await this.collectionInfo(network, address);
+    const [collection, metadata] = await Promise.all([
+      this.collectionInfo(network, address),
+      this.tokenMetadataRepository.save(parseMetadata(info)),
+    ]);
+    const token = Object.assign(new CW721Token(), { tokenId, metadata, collection });
     // We want to keep allNftInfo for general filtering
-    const allNftInfo = _.cloneDeep(tokenDBObject);
-    allNftInfo.metadata.attributes = allNftInfo.metadata.attributes.map(
-      (attribute: CW721TokenAttribute) => {
-        attribute.metadata = null;
-        return attribute;
+    token.allNftInfo = JSON.stringify({
+      ...token,
+      metadata: {
+        ...metadata,
+        attributes: metadata.attributes.map(attribute => ({ ...attribute, metadata: null })),
       },
-    );
-
-    tokenDBObject.allNftInfo = JSON.stringify(allNftInfo);
-    return this.NFTTokenRepository.save(tokenDBObject);
-  }
-
-  async findOneCollectionInDB(
-    network: Network,
-    collectionAddress: string,
-  ): Promise<CW721Collection> {
-    return this.collectionRepository.findOneBy({ network, collectionAddress });
-  }
-
-  async saveNewCollectionInfo(
-    network: Network,
-    collectionAddress: string,
-    oldCollection: CW721Collection,
-  ): Promise<CW721Collection> {
-    // Else we create a new Contract Info and save it to the database
-    const [error, newCollection] = await asyncAction(
-      this.nftQuery.newCW721Contract(network, collectionAddress),
-    );
-
-    if (newCollection) {
-      newCollection.id = oldCollection?.id;
-      return this.collectionRepository.save(newCollection);
-    } else {
-      throw error;
-    }
+    });
+    return this.NFTTokenRepository.save(token);
   }
 
   /// This function is used to load and cache NFT contract_info variables
   async collectionInfo(network: Network, collectionAddress: string): Promise<CW721Collection> {
-    // First we see if the collection exists in the contract
-    const [err, collection] = await asyncAction(
-      this.findOneCollectionInDB(network, collectionAddress),
-    );
-
+    const where = { network, collectionAddress };
+    const savedCollection = await this.collectionRepository.findOneBy(where);
     // If this info has been found in the database and they have a collection Name we simply return it
-    if (!err && collection?.collectionName && collection?.collectionName != "") {
-      return collection;
-    }
+    if (savedCollection?.collectionName) return savedCollection;
 
-    // Else we create a new Contract Info and save it to the database
-    const [newErr, newCollection] = await asyncAction(
-      this.saveNewCollectionInfo(network, collectionAddress, collection),
-    );
+    return this.collectionSaves.run(`${network}/${collectionAddress}`, async () => {
+      const collection =
+        (await this.collectionRepository.findOneBy(where)) ?? new CW721Collection();
+      if (collection.collectionName) return collection;
 
-    // If there is no error, we return the saved object
-    if (!newErr) {
-      return newCollection;
-    }
-
-    // If there is an error, we try to query the information one more time from the database (that may happen when the api saves two info at a time)
-    const [storedErr, storedCollection] = await asyncAction(
-      this.findOneCollectionInDB(network, collectionAddress),
-    );
-
-    if (!storedErr) {
-      return storedCollection;
-    }
-
-    return {
-      id: null,
-      network,
-      symbol: null,
-      collectionAddress,
-      collectionName: null,
-      tokens: [],
-    };
+      const info = await this.nftQuery.getContractInfo(network, collectionAddress).catch(error => {
+        this.logger.warn(`No info for collection ${collectionAddress}: ${error.message}`);
+        return {} as { name?: string; symbol?: string };
+      });
+      Object.assign(collection, {
+        network,
+        collectionAddress,
+        collectionName: info.name,
+        symbol: info.symbol,
+      });
+      return this.collectionRepository.save(collection);
+    });
   }
 
-  /// This function is used to load and cache NFT contract_info variables
-  async CW20CoinInfo(network: Network, coinAddress: string): Promise<CW20Coin> {
-    // First we see if the collection exists in the contract
-    const [err, coin] = await asyncAction(this.tokenRepository.findOneBy({ network, coinAddress }));
-    // If this info has been found in the database, we simply return it
-    if (!err) {
-      return coin;
-    }
+  /// This function is used to load and cache CW20 token_info variables. Null if the contract can't be read
+  async CW20CoinInfo(network: Network, coinAddress: string): Promise<CW20Coin | null> {
+    const savedCoin = await this.coinRepository.findOneBy({ network, coinAddress });
+    if (savedCoin) return savedCoin;
 
-    // Else we create a new Contract Info and save it to the database
-    const [, newToken] = await asyncAction(this.nftQuery.newCW20Contract(network, coinAddress));
-    if (newToken) {
-      await this.tokenRepository.save([newToken]);
-      return newToken;
-    }
-
-    // If there was an error when creating the collection object, we simply return empty info (with null collectionName)
-    return {
-      id: null,
-      network,
-      coinAddress,
-      coinName: null,
-      symbol: null,
-      decimals: null,
-    };
+    return this.coinSaves.run(`${network}/${coinAddress}`, async () => {
+      const coin = await this.coinRepository.findOneBy({ network, coinAddress });
+      if (coin) return coin;
+      try {
+        const info = await this.nftQuery.getTokenInfo(network, coinAddress);
+        return await this.coinRepository.save({
+          network,
+          coinAddress,
+          coinName: info.name,
+          symbol: info.symbol,
+          decimals: String(info.decimals),
+        });
+      } catch (error) {
+        this.logger.warn(`No info for coin ${coinAddress}: ${error.message}`);
+        return null;
+      }
+    });
   }
 
-  parseTokenDBToResponse(tokenInfo: CW721Token): TokenResponse {
+  parseTokenDBToResponse(tokenInfo: CW721Token | null): TokenResponse {
+    const collection = tokenInfo?.collection;
+    const metadata = tokenInfo?.metadata;
     return {
       tokenId: tokenInfo?.tokenId,
-      collectionName: _.truncate(tokenInfo?.collection?.collectionName, { length: 28 }),
-      collectionAddress: tokenInfo?.collection?.collectionAddress,
-      symbol: tokenInfo?.collection?.symbol,
-      imageUrl: fromIPFSImageURLtoImageURL(tokenInfo?.metadata?.image),
-      name: _.truncate(tokenInfo?.metadata?.name, { length: 28 }),
-      attributes: tokenInfo?.metadata?.attributes,
-      description: tokenInfo?.metadata?.description,
-      traits: (tokenInfo?.metadata?.attributes ?? []).map(
-        ({ traitType, value }: { traitType: string; value: string }) => [traitType, value],
-      ),
+      collectionName: truncate(collection?.collectionName, { length: MAX_NAME_LENGTH }),
+      collectionAddress: collection?.collectionAddress,
+      symbol: collection?.symbol,
+      imageUrl: fromIPFSImageURLtoImageURL(metadata?.image),
+      name: truncate(metadata?.name, { length: MAX_NAME_LENGTH }),
+      attributes: metadata?.attributes,
+      description: metadata?.description,
+      traits: (metadata?.attributes ?? []).map(({ traitType, value }) => [traitType, value]),
       allNFTInfo: tokenInfo?.allNftInfo,
     };
-  }
-
-  async parseDistantTokenToDB(tokenId: string, tokenInfo: BlockchainCW721Token) {
-    const dbTokenInfo = new CW721Token();
-    const dbTokenInfoMetadata = new CW721TokenMetadata();
-    dbTokenInfo.tokenId = tokenId;
-    dbTokenInfo.metadata = dbTokenInfoMetadata;
-
-    dbTokenInfoMetadata.tokenUri = tokenInfo.tokenUri;
-    dbTokenInfoMetadata.image = tokenInfo.extension?.image;
-    dbTokenInfoMetadata.imageData = tokenInfo.extension?.imageData;
-    dbTokenInfoMetadata.externalUrl = tokenInfo.extension?.externalUrl;
-    dbTokenInfoMetadata.name = tokenInfo.extension?.name;
-    dbTokenInfoMetadata.backgroundColor = tokenInfo.extension?.backgroundColor;
-    dbTokenInfoMetadata.animationUrl = tokenInfo.extension?.animationUrl;
-    dbTokenInfoMetadata.youtubeUrl = tokenInfo.extension?.youtubeUrl;
-    dbTokenInfoMetadata.attributes = (tokenInfo.extension?.attributes ?? []).map(
-      (attribute: NFTAttribute) => {
-        const dbAttribute = new CW721TokenAttribute();
-        dbAttribute.displayType = attribute?.displayType;
-        dbAttribute.traitType = attribute?.traitType;
-        dbAttribute.value = attribute?.value;
-        dbAttribute.metadata = dbTokenInfoMetadata;
-        return dbAttribute;
-      },
-    );
-    await this.tokenMetadataRepository.save([dbTokenInfoMetadata]);
-    return dbTokenInfo;
-  }
-
-  async nftsInTrade(network: Network) {
-    // We want to get all Tokens that appeared in the trade
-    return await this.NFTTokenRepository.createQueryBuilder("token")
-      .innerJoin(
-        "trade_info_orm_cw721_assets_cw721_token",
-        "token_join",
-        "token_join.cw721_token_id = token.id",
-      )
-      .innerJoin("trade_info_orm", "tradeInfo", "tradeInfo.id = token_join.trade_info_orm_id")
-      //and their metadata
-      .leftJoinAndSelect("token.collection", "collection")
-      .leftJoinAndSelect("token.metadata", "metadata")
-      .leftJoinAndSelect("metadata.attributes", "attributes")
-      .where("collection.network = :network", { network })
-      .limit(10)
-      .getMany();
-    //.map(this.parseTokenDBToResponse)
   }
 
   // Allows to parse a token preview (address, token_id) object to it's metadata
@@ -299,24 +186,49 @@ export class UtilsService {
     network: Network,
     preview: string,
   ): Promise<{ cw721Coin: TokenResponse }> {
-    let parsedPreview = JSON.parse(preview);
-
-    // And now we add the metadata do the same for the preview NFT
-    if (parsedPreview?.cw721Coin) {
-      parsedPreview = await this.addCW721Info(network, parsedPreview);
-    }
-    return parsedPreview;
+    return this.addPreviewInfo(network, JSON.parse(preview));
   }
 
-  async addCW721Info(network: Network, asset): Promise<{ cw721Coin: TokenResponse }> {
-    const address = asset.cw721Coin.address;
-    const tokenId = asset.cw721Coin.tokenId;
+  /** Replaces an NFT by its metadata. Other assets stay as they are. */
+  async addPreviewInfo(network: Network, preview: any): Promise<{ cw721Coin: TokenResponse }> {
+    if (!preview?.cw721Coin) return preview;
+    const { address, tokenId } = preview.cw721Coin;
+    return { cw721Coin: await this.nftTokenInfo(network, address, tokenId) };
+  }
 
-    const tokenInfo = await this.nftTokenInfo(network, address, tokenId);
+  /** The preview to keep along with a notification. */
+  async notificationPreview(
+    network: Network,
+    preview: any,
+  ): Promise<{ cw721Coin?: TokenResponse }> {
+    const parsedPreview = (await this.addPreviewInfo(network, preview)) ?? ({} as any);
+    if (!parsedPreview.cw721Coin) return parsedPreview;
+    const { attributes, ...token } = parsedPreview.cw721Coin;
     return {
       cw721Coin: {
-        ...tokenInfo,
+        ...token,
+        attributes: (attributes ?? []).map(attribute => ({ ...attribute, metadata: null })),
       },
     };
   }
+}
+
+function parseMetadata({ tokenUri, extension }: BlockchainCW721Token): CW721TokenMetadata {
+  const metadata = new CW721TokenMetadata();
+  metadata.tokenUri = tokenUri;
+  metadata.image = extension?.image;
+  metadata.imageData = extension?.imageData;
+  metadata.externalUrl = extension?.externalUrl;
+  metadata.name = extension?.name;
+  metadata.backgroundColor = extension?.backgroundColor;
+  metadata.animationUrl = extension?.animationUrl;
+  metadata.youtubeUrl = extension?.youtubeUrl;
+  metadata.attributes = (extension?.attributes ?? []).map((attribute: NFTAttribute) => {
+    const dbAttribute = new CW721TokenAttribute();
+    dbAttribute.displayType = attribute?.displayType;
+    dbAttribute.traitType = attribute?.traitType;
+    dbAttribute.value = attribute?.value;
+    return dbAttribute;
+  });
+  return metadata;
 }

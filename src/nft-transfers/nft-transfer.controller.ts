@@ -4,15 +4,19 @@ import { Crud } from "@rewiko/crud";
 import { ApiTags } from "@nestjs/swagger";
 import { NetworkParam } from "../utils/blockchain/dto/network.dto";
 import { NFTTransferTransaction } from "./entities/nft-transfer.entity";
-import { TypeOrmCrudService } from "@rewiko/crud-typeorm";
+import { PagedCrudService } from "../utils/crud/paged-crud.service";
+import { TokenStore } from "../utils-api/token-store.service";
 import { InjectRepository } from "@nestjs/typeorm";
 import { Repository } from "typeorm";
 import { NFTTransferResultInterceptor } from "./interceptors/nft-transfer.interceptor";
 
 @Injectable()
-export class NftTransferCrudService extends TypeOrmCrudService<NFTTransferTransaction> {
-  constructor(@InjectRepository(NFTTransferTransaction) repo: Repository<NFTTransferTransaction>) {
-    super(repo);
+export class NftTransferCrudService extends PagedCrudService<NFTTransferTransaction> {
+  constructor(
+    @InjectRepository(NFTTransferTransaction) repo: Repository<NFTTransferTransaction>,
+    tokens: TokenStore,
+  ) {
+    super(repo, tokens);
   }
 }
 
@@ -69,10 +73,4 @@ export class NftTransferController {
   async update(@Param() params: NetworkParam) {
     return this.nftTransferService.update(params.network);
   }
-  /*
-  @Patch("reset/:network/")
-  async reset(@Param() params: NetworkParam) {
-    return this.nftTransferService.reset(params.network);
-  }
-  */
 }

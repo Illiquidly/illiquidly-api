@@ -1,6 +1,6 @@
 import { Transform } from "class-transformer";
 import { IsInt, IsOptional } from "class-validator";
-import { Network } from "src/utils/blockchain/dto/network.dto";
+import { Network } from "../../utils/blockchain/dto/network.dto";
 import { IsAddress } from "../../utils/nest/addressValidator";
 
 export class NotificationsQuery {

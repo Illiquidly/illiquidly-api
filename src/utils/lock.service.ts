@@ -1,10 +1,10 @@
 import { Inject, Injectable } from "@nestjs/common";
 import Redlock from "redlock";
 import { ConfigType } from "@nestjs/config";
-import { nftContentAPIConfig } from "./configuration.js";
+import { nftContentAPIConfig } from "./configuration";
 import { InjectRedis } from "@liaoliaots/nestjs-redis";
 import Redis from "ioredis";
-import { asyncAction } from "./js/asyncAction.js";
+import { asyncAction } from "./js/asyncAction";
 
 @Injectable()
 export class RedLockService {

@@ -1,185 +1,188 @@
-import { Injectable, NotFoundException } from "@nestjs/common";
-import { asyncAction } from "../utils/js/asyncAction";
-import { Network } from "../utils/blockchain/dto/network.dto";
-import { UtilsService } from "../utils-api/utils.service";
-import { QueryLimitService } from "../utils/queryLimit.service";
-import { BlockchainRaffleQuery } from "../utils/blockchain/raffleQuery";
-import { BlockchainNFTQuery } from "../utils/blockchain/nft_query";
+import { Injectable } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
-import { Repository } from "typeorm";
+import { In, Repository } from "typeorm";
+import { ValuedCoin, ValuedCW20Coin } from "../utils-api/entities/nft-info.entity";
+import { UtilsService } from "../utils-api/utils.service";
+import { orNotFound } from "../utils/blockchain/chainAnswer";
+import { Network } from "../utils/blockchain/dto/network.dto";
+import { BlockChainRaffleResponse } from "../utils/blockchain/dto/raffle-info.dto";
+import { BlockchainRaffleQuery } from "../utils/blockchain/raffleQuery";
+import { Coalescer, Throttled } from "../utils/concurrency";
+import { formatNiceLuna } from "../utils/js/parseCoin";
+import { FavoriteList } from "../utils/nest/favorites";
+import { RaffleInfoResponse, RaffleResponse, TicketPrice } from "./dto/getRaffles.dto";
 import {
+  NotificationStatus,
+  Participant,
   Raffle,
   RaffleFavorite,
   RaffleNotification,
-  NotificationStatus,
-  Participant,
 } from "./entities/raffle.entity";
-import { ValuedCoin, ValuedCW20Coin } from "../utils-api/entities/nft-info.entity";
-import { formatNiceLuna } from "../utils/js/parseCoin";
-import { Asset, CW721Coin } from "../utils-api/dto/nft.dto";
-import { BlockChainRaffleResponse } from "src/utils/blockchain/dto/raffle-info.dto";
-import { RaffleInfoResponse, RaffleResponse, TicketPrice } from "./dto/getRaffles.dto";
-const pMap = require("p-map");
-const _ = require("lodash");
+
+/** How late the state of a raffle may change after one of its deadlines */
+const STATES_MAX_AGE_MS = 1_000;
 
 @Injectable()
 export class RafflesService {
-  raffleQuery: BlockchainRaffleQuery;
-  nftQuery: BlockchainNFTQuery;
+  private readonly raffleUpdates = new Coalescer<Raffle>();
+  private readonly stateUpdate = new Throttled(STATES_MAX_AGE_MS, () => this.updateStates());
+  private readonly favorites: FavoriteList<"raffles", Raffle>;
+
   constructor(
     @InjectRepository(Raffle) private rafflesRepository: Repository<Raffle>,
+    @InjectRepository(Participant) private participantRepository: Repository<Participant>,
     @InjectRepository(RaffleNotification)
     private notificationRepository: Repository<RaffleNotification>,
-    @InjectRepository(RaffleFavorite)
-    private favoriteRepository: Repository<RaffleFavorite>,
+    @InjectRepository(RaffleFavorite) favoriteRepository: Repository<RaffleFavorite>,
     private readonly utilsService: UtilsService,
-    private readonly queryLimitService: QueryLimitService,
+    private readonly raffleQuery: BlockchainRaffleQuery,
   ) {
-    this.raffleQuery = new BlockchainRaffleQuery(
-      this.queryLimitService.sendIndependentQuery.bind(this.queryLimitService),
-    );
-
-    this.nftQuery = new BlockchainNFTQuery(
-      this.queryLimitService.sendIndependentQuery.bind(this.queryLimitService),
-    );
+    this.favorites = new FavoriteList(favoriteRepository, rafflesRepository, "raffles");
   }
 
-  private async queryDistantRaffleAndParseForDB(
-    network: Network,
-    raffleId: number,
-  ): Promise<Raffle> {
-    // We try to query the raffle on_chain directly :
-    const [queryErr, distantRaffleInfo]: [any, BlockChainRaffleResponse] = await asyncAction(
-      this.raffleQuery.getRaffleInfo(network, raffleId),
-    );
-    if (queryErr) {
-      throw new NotFoundException("Raffle Not Found");
-    }
-    // We parse the new queried object for the database
-
-    return this.mapDistantRaffleToDB(network, distantRaffleInfo);
+  /** Moves on the raffles that reached a deadline, which no transaction tells us about. */
+  ensureStatesAreCurrent(): Promise<void> {
+    return this.stateUpdate.run();
   }
 
-  async updateRaffleAndParticipants(network: Network, raffleId: number): Promise<Raffle> {
-    const [, raffleInfo]: [any, Raffle] = await asyncAction(
-      this.rafflesRepository.findOne({
-        relations: {
-          participants: true,
-        },
-        where: { raffleId, network },
-      }),
-    );
-    const raffleDBObject = await this.queryDistantRaffleAndParseForDB(network, raffleId);
-    // We save  to the database
-    if (raffleInfo) {
-      raffleDBObject.id = raffleInfo?.id;
-      raffleDBObject.participants = raffleInfo?.participants ?? [];
-    }
+  private async updateStates(): Promise<void> {
+    await this.rafflesRepository.query(`
+        UPDATE raffle
+        SET state = 'started'
+        WHERE NOW() > raffle_start_date
+        AND state = 'created'
+      `);
 
-    await this.addRaffleParticipantsToDB(network, raffleDBObject);
-    await this.rafflesRepository.save([raffleDBObject]);
+    await this.rafflesRepository.query(`
+        UPDATE raffle
+        SET state = 'closed'
+        WHERE NOW() > DATE_ADD(raffle_start_date, INTERVAL raffle_duration second)
+        AND state = 'started'
+      `);
 
-    // Then we update the participants of the raffle
-    return raffleDBObject;
+    await this.rafflesRepository.query(`
+        UPDATE raffle
+        SET state = 'finished'
+        WHERE NOW() > DATE_ADD(DATE_ADD(raffle_start_date, INTERVAL raffle_duration second), INTERVAL raffle_timeout second)
+        AND state = 'closed'
+        AND randomness_owner IS NOT NULL
+      `);
+  }
+
+  updateRaffleAndParticipants(network: Network, raffleId: number): Promise<Raffle> {
+    return this.raffleUpdates.run(`${network}/${raffleId}`, async () => {
+      const [savedRaffle, distantRaffle] = await Promise.all([
+        this.rafflesRepository.findOne({
+          relations: { participants: true, coinTicketPrice: true, cw20TicketPrice: true },
+          where: { raffleId, network },
+        }),
+        orNotFound(this.raffleQuery.getRaffleInfo(network, raffleId), "Raffle Not Found"),
+      ]);
+      const raffle = await this.mapDistantRaffleToDB(network, distantRaffle, savedRaffle);
+      await this.rafflesRepository.save(raffle);
+      raffle.participants = await this.updateParticipants(raffle, savedRaffle?.participants ?? []);
+      return raffle;
+    });
   }
 
   async getRaffleById(network: Network, raffleId: number): Promise<RaffleResponse> {
     const raffleDBObject = await this.updateRaffleAndParticipants(network, raffleId);
-    return await this.parseRaffleDBToResponse(network, raffleDBObject);
+    return this.parseRaffleDBToResponse(network, raffleDBObject);
   }
 
-  async addRaffleParticipantsToDB(network, raffle: Raffle) {
-    raffle.participants = raffle.participants ? raffle.participants : [];
-    const nbRegisteredParticipants = _.sumBy(
-      raffle.participants,
-      (participant: Participant) => participant.ticketNumber,
-    );
-    const participants = await this.raffleQuery.getAllParticipants(
-      network,
+  /** Counts the tickets bought since `participants` were saved. */
+  private async updateParticipants(
+    raffle: Raffle,
+    participants: Participant[],
+  ): Promise<Participant[]> {
+    const knownTickets = participants.reduce((total, p) => total + p.ticketNumber, 0);
+    const newOwners = await this.raffleQuery.getTicketOwners(
+      raffle.network,
       raffle.raffleId,
-      nbRegisteredParticipants ? nbRegisteredParticipants - 1 : null,
+      knownTickets,
+      raffle.numberOfTickets,
     );
-    // First we count the number of participant occurence :
-    const participantCounts = _.countBy(participants);
+    if (!newOwners.length) return participants;
 
-    (Object.entries(participantCounts) ?? []).forEach(([key, value]: [string, number]) => {
-      //1. We search if the participant already exists in the currentParticipants array
-      const existingParticipantObject: Participant[] = (raffle.participants ?? []).filter(
-        (participant: Participant) => participant.user == key,
-      );
-      // 2. If it exists we update the number of tickets
-      // ANd we update the timestamp at which the object was last updated
-      if (existingParticipantObject.length != 0) {
-        existingParticipantObject[0].ticketNumber += value;
-        existingParticipantObject[0].updatedAt = new Date(Date.now());
+    const byUser = new Map(participants.map(p => [p.user, p]));
+    const changed = new Set<Participant>();
+    const updatedAt = new Date();
+    for (const user of newOwners) {
+      let participant = byUser.get(user);
+      if (!participant) {
+        participant = Object.assign(new Participant(), {
+          raffleId: raffle.id,
+          user,
+          ticketNumber: 0,
+        });
+        byUser.set(user, participant);
       }
-      //3. If it doesn't exists, we create a new
-      else {
-        const p = new Participant();
-        p.user = key;
-        p.ticketNumber = value;
-        p.updatedAt = new Date(Date.now());
-        raffle.participants.push(p);
-      }
-      return null;
-    });
+      participant.ticketNumber++;
+      participant.updatedAt = updatedAt;
+      changed.add(participant);
+    }
+    await this.participantRepository.save([...changed], { chunk: 500 });
+    return [...byUser.values()];
   }
 
-  async mapDistantRaffleToDB(
+  /** Takes the place of `savedRaffle`, if there is one. */
+  private async mapDistantRaffleToDB(
     network: Network,
-    raffleInfo: BlockChainRaffleResponse,
+    { raffleId, raffleState, raffleInfo }: BlockChainRaffleResponse,
+    savedRaffle?: Raffle,
   ): Promise<Raffle> {
-    let [cw20TicketPrice, coinTicketPrice] = [null, null];
+    const { coin, cw20Coin } = raffleInfo.raffleTicketPrice;
+    const options = raffleInfo.raffleOptions;
 
-    if (raffleInfo.raffleInfo.raffleTicketPrice.cw20Coin) {
+    let cw20TicketPrice: ValuedCW20Coin = null;
+    if (cw20Coin) {
       cw20TicketPrice = new ValuedCW20Coin();
-      cw20TicketPrice.amount = raffleInfo.raffleInfo.raffleTicketPrice.cw20Coin.amount;
-      cw20TicketPrice.cw20Coin = await this.utilsService.CW20CoinInfo(
-        network,
-        raffleInfo.raffleInfo.raffleTicketPrice.cw20Coin.address,
-      );
+      cw20TicketPrice.id = savedRaffle?.cw20TicketPrice?.id;
+      cw20TicketPrice.amount = cw20Coin.amount;
+      cw20TicketPrice.cw20Coin = await this.utilsService.CW20CoinInfo(network, cw20Coin.address);
     }
 
-    if (raffleInfo.raffleInfo.raffleTicketPrice.coin) {
+    let coinTicketPrice: ValuedCoin = null;
+    if (coin) {
       coinTicketPrice = new ValuedCoin();
-      coinTicketPrice.id = null;
-      coinTicketPrice.amount = raffleInfo.raffleInfo.raffleTicketPrice.coin.amount;
-      coinTicketPrice.denom = raffleInfo.raffleInfo.raffleTicketPrice.coin.denom;
+      coinTicketPrice.id = savedRaffle?.coinTicketPrice?.id;
+      coinTicketPrice.amount = coin.amount;
+      coinTicketPrice.denom = coin.denom;
       coinTicketPrice.network = network;
     }
+
+    const tokens = await Promise.all(
+      raffleInfo.assets
+        .filter(asset => asset.cw721Coin)
+        .map(({ cw721Coin: { address, tokenId } }) =>
+          this.utilsService.nftTokenInfoFromDB(network, address, tokenId),
+        ),
+    );
+
     return {
-      id: null,
+      id: savedRaffle?.id,
       network,
-      raffleId: raffleInfo.raffleId,
-      owner: raffleInfo.raffleInfo.owner,
-      state: raffleInfo.raffleState,
-      cw721Assets: await pMap(
-        raffleInfo.raffleInfo.assets.filter((asset: Asset) => !!asset.cw721Coin),
-        async (asset: CW721Coin) => {
-          const token = await this.utilsService.nftTokenInfoFromDB(
-            network,
-            asset.cw721Coin.address,
-            asset.cw721Coin.tokenId,
-          );
-          return token;
-        },
-      ),
-      cw1155Assets: raffleInfo.raffleInfo.assets.filter((asset: Asset) => asset.cw1155Coin),
+      raffleId,
+      owner: raffleInfo.owner,
+      state: raffleState,
+      // A token that can't be found anywhere has no row to refer to
+      cw721Assets: tokens.filter(token => token),
+      cw1155Assets: raffleInfo.assets.filter(asset => asset.cw1155Coin),
       cw20TicketPrice,
       coinTicketPrice,
-      numberOfTickets: raffleInfo.raffleInfo.numberOfTickets,
-      winner: raffleInfo.raffleInfo.winner,
-      randomnessOwner: raffleInfo.raffleInfo.randomness?.randomnessOwner,
-      raffleStartDate: new Date(raffleInfo.raffleInfo.raffleOptions.raffleStartTimestamp / 1000000),
-      raffleDuration: raffleInfo.raffleInfo.raffleOptions.raffleDuration,
-      raffleTimeout: raffleInfo.raffleInfo.raffleOptions.raffleTimeout,
-      comment: raffleInfo.raffleInfo.raffleOptions.comment,
-      maxParticipantNumber: raffleInfo.raffleInfo.raffleOptions.maxParticipantNumber,
-      maxTicketPerAddress: raffleInfo.raffleInfo.raffleOptions.maxTicketPerAddress,
-      rafflePreview:
-        raffleInfo.raffleInfo.assets[raffleInfo.raffleInfo.raffleOptions.rafflePreview],
-      participants: null,
-      raffleFavorites: null,
+      numberOfTickets: raffleInfo.numberOfTickets,
+      winner: raffleInfo.winner,
+      randomnessOwner: raffleInfo.randomness?.randomnessOwner,
+      raffleStartDate: new Date(options.raffleStartTimestamp / 1000000),
+      raffleDuration: options.raffleDuration,
+      raffleTimeout: options.raffleTimeout,
+      comment: options.comment,
+      maxParticipantNumber: options.maxParticipantNumber,
+      maxTicketPerAddress: options.maxTicketPerAddress,
+      rafflePreview: raffleInfo.assets[options.rafflePreview],
+      // Left out of the save: these are updated on their own
+      participants: undefined,
+      raffleFavorites: undefined,
     };
   }
 
@@ -188,7 +191,7 @@ export class RafflesService {
     if (raffle.cw20TicketPrice) {
       raffleTicketPrice = {
         cw20Coin: {
-          currency: raffle.cw20TicketPrice.cw20Coin.coinAddress,
+          currency: raffle.cw20TicketPrice.cw20Coin?.coinAddress,
           amount: raffle.cw20TicketPrice.amount,
         },
       };
@@ -231,9 +234,7 @@ export class RafflesService {
         comment: raffle.comment,
         maxParticipantNumber: raffle.maxParticipantNumber,
         maxTicketPerAddress: raffle.maxTicketPerAddress,
-        rafflePreview: raffle.rafflePreview.cw721Coin
-          ? await this.addCW721Info(network, raffle.rafflePreview)
-          : raffle.rafflePreview,
+        rafflePreview: await this.utilsService.addPreviewInfo(network, raffle.rafflePreview),
       },
     };
 
@@ -247,21 +248,6 @@ export class RafflesService {
     };
   }
 
-  // We get the collection name
-
-  async addCW721Info(network: Network, asset) {
-    const address = asset.cw721Coin.address;
-    const tokenId = asset.cw721Coin.tokenId;
-
-    const tokenInfo = await this.utilsService.nftTokenInfo(network, address, tokenId);
-
-    return {
-      cw721Coin: {
-        ...tokenInfo,
-      },
-    };
-  }
-
   async readNotifications(network: Network, user: string) {
     await this.notificationRepository
       .createQueryBuilder()
@@ -272,89 +258,15 @@ export class RafflesService {
       .execute();
   }
 
-  async addFavoriteRaffle(network: Network, user: string, raffleId: number[]) {
-    let currentFavorite: RaffleFavorite = await this.favoriteRepository.findOne({
-      relations: {
-        raffles: true,
-      },
-      where: {
-        network,
-        user,
-      },
-    });
-
-    if (!currentFavorite) {
-      currentFavorite = {
-        id: null,
-        network,
-        user,
-        raffles: [],
-      };
-    }
-    // We query the raffle informations
-    const raffles = await pMap(raffleId, async raffleId =>
-      this.rafflesRepository.findOneBy({ network, raffleId }),
-    );
-
-    currentFavorite.raffles = _.uniqBy(
-      currentFavorite.raffles.concat(raffles),
-      (raffle: Raffle) => raffle.id,
-    );
-
-    // We save to the database
-    this.favoriteRepository.save(currentFavorite);
-    return currentFavorite;
+  addFavoriteRaffle(network: Network, user: string, raffleId: number[]) {
+    return this.favorites.add(network, user, { raffleId: In(raffleId) });
   }
 
-  async setFavoriteRaffle(network: Network, user: string, raffleId: number[]) {
-    let currentFavorite: RaffleFavorite = await this.favoriteRepository.findOne({
-      relations: {
-        raffles: true,
-      },
-      where: {
-        network,
-        user,
-      },
-    });
-
-    if (!currentFavorite) {
-      currentFavorite = {
-        id: null,
-        network,
-        user,
-        raffles: [],
-      };
-    }
-    // We query the raffle informations
-    currentFavorite.raffles = await pMap(_.uniq(raffleId), async raffleId =>
-      this.rafflesRepository.findOneBy({ network, raffleId }),
-    );
-
-    // We save to the database
-    this.favoriteRepository.save(currentFavorite);
-    return currentFavorite;
+  setFavoriteRaffle(network: Network, user: string, raffleId: number[]) {
+    return this.favorites.set(network, user, { raffleId: In(raffleId) });
   }
 
-  async removeFavoriteRaffle(network: Network, user: string, raffleId: number[]) {
-    const currentFavorite: RaffleFavorite = await this.favoriteRepository.findOne({
-      relations: {
-        raffles: true,
-      },
-      where: {
-        network,
-        user,
-      },
-    });
-
-    if (!currentFavorite) {
-      return;
-    }
-
-    // We update the raffles
-    currentFavorite.raffles = currentFavorite.raffles.filter(
-      raffle => !raffleId.includes(raffle.raffleId),
-    );
-    this.favoriteRepository.save(currentFavorite);
-    return currentFavorite;
+  removeFavoriteRaffle(network: Network, user: string, raffleId: number[]) {
+    return this.favorites.remove(network, user, raffle => raffleId.includes(raffle.raffleId));
   }
 }

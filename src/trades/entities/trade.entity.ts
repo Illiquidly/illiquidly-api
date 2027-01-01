@@ -7,6 +7,7 @@ import {
 import {
   Column,
   Entity,
+  Index,
   JoinColumn,
   JoinTable,
   ManyToMany,
@@ -18,9 +19,12 @@ import {
   Unique,
 } from "typeorm";
 import { Network } from "../../utils/blockchain/dto/network.dto";
-import { TokenResponse } from "src/utils-api/dto/nft.dto";
+import { TokenResponse } from "../../utils-api/dto/nft.dto";
 
 // TODO table.text("whole_data");
+@Index(["owner"])
+@Index(["state"])
+@Index(["time"])
 @Entity()
 export class TradeInfoORM {
   @PrimaryGeneratedColumn()
@@ -182,6 +186,7 @@ export enum TradeNotificationStatus {
   read = "read",
 }
 
+@Index(["network", "user", "time"])
 @Entity()
 export class TradeNotification {
   @PrimaryGeneratedColumn()
